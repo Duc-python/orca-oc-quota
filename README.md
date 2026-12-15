@@ -59,9 +59,9 @@ the plugin API cannot write Orca's global settings or `agentDefaultEnv`. Choose 
 1. Open the **oc-quota Pool** panel and copy the line in the **Chat UI bridge** card. In Orca open
    **Settings → Agents**, expand the **OpenCode** row and paste the line into its **Environment**
    field (space-separated `NAME=VALUE` tokens), then press **Enter** (or leave the field) so Orca
-   saves it. The line sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, their lowercase forms and
-   `NO_PROXY` to `localhost,127.0.0.1,::1` for the OpenCode chat process. Re-paste it if you
-   change the **Local bridge port** setting.
+   saves it. The line sets `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (`localhost,127.0.0.1,::1`)
+   for the OpenCode chat process — the trio OpenCode's `acp` server was verified to honor.
+   Re-paste it if you change the **Local bridge port** setting.
 2. Or set Orca's global **HTTP proxy URL** (`httpProxyUrl`) to the bridge URL shown in the card
    (`http://127.0.0.1:43128` by default).
 

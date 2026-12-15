@@ -171,15 +171,11 @@ export default function Panel() {
       : 'warning'
   const bridgeBadgeTone = snap.bridge.listening ? 'success' : snap.bridge.error ? 'danger' : 'warning'
   // Orca's per-agent Environment field parses space-separated NAME=VALUE entries.
+  // OpenCode's ACP process was verified to honor the uppercase trio below.
   const bridgeEnvText = [
     `HTTPS_PROXY=${snap.bridge.url}`,
     `HTTP_PROXY=${snap.bridge.url}`,
-    `ALL_PROXY=${snap.bridge.url}`,
-    `https_proxy=${snap.bridge.url}`,
-    `http_proxy=${snap.bridge.url}`,
-    `all_proxy=${snap.bridge.url}`,
-    'NO_PROXY=localhost,127.0.0.1,::1',
-    'no_proxy=localhost,127.0.0.1,::1'
+    'NO_PROXY=localhost,127.0.0.1,::1'
   ].join(' ')
 
   return (
