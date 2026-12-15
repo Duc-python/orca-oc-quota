@@ -36,12 +36,38 @@ function fixtureSnapshot(overrides: Partial<PoolSnapshot> = {}): PoolSnapshot {
     ],
     busy: { probe: false, scan: false },
     lastJob: null,
+    bridge: {
+      listening: true,
+      host: '127.0.0.1',
+      port: 43128,
+      url: 'http://127.0.0.1:43128',
+      error: null,
+      activeTunnels: 1,
+      totalTunnels: 4,
+      lastProxyKey: '127.0.0.1:18081',
+      lastTarget: 'opencode.ai:443',
+      lastAt: 1_700_000_000_000
+    },
     ...overrides
   }
 }
 
-test('panel shows the pool, recent launch and English proxy controls', async () => {
-  const snap = fixtureSnapshot()
+test('panel shows the pool, Chat UI bridge, recent launch and English proxy controls', async () => {
+  const base = fixtureSnapshot()
+  const snap = fixtureSnapshot({
+    assignments: [
+      {
+        terminalId: null,
+        workspaceId: 'ws-1',
+        workspaceKind: null,
+        agent: 'opencode',
+        proxyKey: '127.0.0.1:18081',
+        at: 1_700_000_000_000,
+        surface: 'chat'
+      },
+      ...base.assignments
+    ]
+  })
   const host = mockHost({ requests: { 'pool.status': snap } })
   const view = await mount(panel, { host })
   await view.settled()
@@ -51,17 +77,47 @@ test('panel shows the pool, recent launch and English proxy controls', async () 
   assert.ok(view.find({ text: '1 limited' }))
   assert.ok(view.find({ text: '0 dead/cooling' }))
   assert.ok(view.find({ text: '127.0.0.1:18081' }))
+  assert.ok(view.find({ text: /127\.0\.0\.1:18081 → opencode · Chat UI · ws-1/ }))
   assert.ok(view.find({ text: /127\.0\.0\.1:18081 → opencode \(term-1\)/ }))
+  assert.ok(view.find({ text: 'Chat UI bridge' }))
+  assert.ok(view.find({ text: 'Listening' }))
+  assert.ok(view.find({ text: 'http://127.0.0.1:43128' }))
+  assert.ok(view.find({ text: /Settings → Agents → OpenCode → Environment/ }))
+  assert.ok(view.find({ text: /HTTPS_PROXY=http:\/\/127\.0\.0\.1:43128 HTTP_PROXY=/ }))
+  assert.ok(view.find({ text: /Active tunnels: 1 · total: 4 · last: 127\.0\.0\.1:18081 → opencode\.ai:443/ }))
   assert.ok(view.find({ role: 'button', text: 'Rotate proxy' }))
   assert.ok(view.find({ role: 'button', text: 'Launch OpenCode through proxy' }))
   assert.ok(view.find({ role: 'button', text: 'Probe' }))
   assert.ok(view.find({ role: 'button', text: 'Probe all' }))
   assert.ok(view.find({ role: 'button', text: 'Scan TCP' }))
   assert.ok(view.find({ role: 'button', text: 'Reload' }))
-  // No proxy URL (or credentials) ever reaches the panel.
-  assert.equal(JSON.stringify(view.tree()).includes('http://'), false)
+  // Only the local loopback bridge URL reaches the panel, never an upstream
+  // proxy URL or credentials.
+  const tree = JSON.stringify(view.tree())
+  assert.equal(tree.includes('user:pass'), false)
+  const urls = [...new Set(tree.match(/http:\/\/[^"\\\s]+/g) ?? [])]
+  assert.deepEqual(urls, ['http://127.0.0.1:43128'])
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('panel shows bridge bind errors and non-listening state', async () => {
+  const base = fixtureSnapshot()
+  const snap = fixtureSnapshot({
+    bridge: {
+      ...base.bridge,
+      listening: false,
+      error: 'bridge port 43128 is already in use; set a different bridge port in Settings'
+    }
+  })
+  const host = mockHost({ requests: { 'pool.status': snap } })
+  const view = await mount(panel, { host })
+  await view.settled()
+  assert.ok(view.find({ text: 'Error' }))
+  assert.ok(view.find({ text: /already in use/ }))
+  assert.ok(view.find({ text: /HTTPS_PROXY=http:\/\/127\.0\.0\.1:43128/ }))
+  assert.deepEqual(view.errors, [])
   await view.unmount()
 })
 
@@ -79,7 +135,7 @@ test('Rotate proxy and Launch OpenCode call the worker and update the panel', as
       },
       'pool.launch': (input) => {
         requestCalls.push({ name: 'pool.launch', input })
-        return { terminalId: 'term-9', snapshot: launched }
+        return { sessionId: 'ses-9', handle: 'tab-9', snapshot: launched }
       }
     }
   })
@@ -92,7 +148,7 @@ test('Rotate proxy and Launch OpenCode call the worker and update the panel', as
   assert.ok(view.find({ text: '127.0.0.1:18082' }))
 
   await view.press({ text: 'Launch OpenCode through proxy' })
-  assert.ok(view.find({ text: 'Opened OpenCode in terminal term-9' }))
+  assert.ok(view.find({ text: 'Opened OpenCode in Orca Chat UI (session ses-9)' }))
   assert.ok(view.find({ text: '127.0.0.1:18083' }))
 
   assert.deepEqual(

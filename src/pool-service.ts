@@ -19,8 +19,10 @@ import { classify, clean } from './ocp/classify'
 import { killAllProcesses, runProcess } from './ocp/process'
 import { findOpencode } from './ocp/opencode'
 import { NO_PROXY, mapLimit, probeConfig, proxyEnv } from './ocp/probe-utils'
+import { PoolBridge, type BridgeAllocation, type BridgeState } from './bridge'
 import type {
   AssignmentView,
+  BridgeView,
   JobView,
   PoolSnapshot,
   ProxyView,
@@ -33,6 +35,7 @@ export type PoolServiceOptions = {
   opencodePath?: string
   whenNoProxy?: WhenNoProxy
   probeCount?: number
+  bridgePort?: number
   onLog?: (message: string) => void
 }
 
@@ -61,11 +64,50 @@ function probeError(error: unknown): string {
   return errorMessage(error).replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
+function normalizeBridgePort(value: unknown): number {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return 43128
+  const port = Math.trunc(parsed)
+  if (port === 0) return 0 // tests: bind an ephemeral loopback port
+  return Math.max(1024, Math.min(65535, port))
+}
+
+function bridgeDefaults(port: number): BridgeView {
+  return {
+    listening: false,
+    host: '127.0.0.1',
+    port,
+    url: `http://127.0.0.1:${port}`,
+    error: null,
+    activeTunnels: 0,
+    totalTunnels: 0,
+    lastProxyKey: null,
+    lastTarget: null,
+    lastAt: null
+  }
+}
+
+function bridgeView(state: BridgeState): BridgeView {
+  return {
+    listening: state.listening,
+    host: state.host,
+    port: state.port,
+    url: state.url,
+    error: state.error,
+    activeTunnels: state.activeTunnels,
+    totalTunnels: state.totalTunnels,
+    lastProxyKey: state.lastProxyKey,
+    lastTarget: state.lastTarget,
+    lastAt: state.lastAt
+  }
+}
+
 export class PoolService {
   private configDirInput: string
   private opencodePath: string
   private whenNoProxy: WhenNoProxy
   private probeCount: number
+  private bridgePort: number
   private readonly onLog?: (message: string) => void
   private cache: PoolCache | null = null
   private cursorValue: number | null = null
@@ -73,6 +115,10 @@ export class PoolService {
   private busy = { probe: false, scan: false }
   private lastJob: JobView | null = null
   private persistChain: Promise<void> = Promise.resolve()
+  private bridge: PoolBridge | null = null
+  private bridgeChain: Promise<void> = Promise.resolve()
+  private emitTimer: ReturnType<typeof setTimeout> | null = null
+  private lastEmitAt = 0
   private disposed = false
 
   onChange: ((snapshot: PoolSnapshot) => void) | null = null
@@ -82,7 +128,9 @@ export class PoolService {
     this.opencodePath = String(options.opencodePath ?? '').trim()
     this.whenNoProxy = options.whenNoProxy === 'direct' ? 'direct' : 'block'
     this.probeCount = this.normalizeCount(options.probeCount)
+    this.bridgePort = normalizeBridgePort(options.bridgePort ?? 43128)
     this.onLog = options.onLog
+    this.scheduleBridgeRestart()
   }
 
   private normalizeCount(value: unknown): number {
@@ -91,11 +139,84 @@ export class PoolService {
     return Math.max(1, Math.min(1000, Math.trunc(parsed)))
   }
 
+  private scheduleBridgeRestart(): void {
+    this.bridgeChain = this.bridgeChain
+      .then(async () => {
+        const previous = this.bridge
+        this.bridge = null
+        if (previous) await previous.stop().catch(() => undefined)
+        if (this.disposed) return
+
+        const bridge = new PoolBridge({
+          port: this.bridgePort,
+          pickProxy: (exclude) => this.pickSync(exclude),
+          directWhenEmpty: () => this.whenNoProxy === 'direct',
+          onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
+          onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
+          onLog: (message) => this.onLog?.(message)
+        })
+        this.bridge = bridge
+        const state = await bridge.start()
+        if (this.bridge !== bridge) {
+          await bridge.stop().catch(() => undefined)
+          return
+        }
+        if (state.error) this.onLog?.(`oc-quota: ${state.error}`)
+        else this.onLog?.(`oc-quota: Chat UI bridge listening on ${state.url}`)
+        this.emitChange()
+      })
+      .catch((error: unknown) => {
+        this.onLog?.(`oc-quota: could not start bridge: ${errorMessage(error)}`)
+      })
+  }
+
+  private handleBridgeFailure(proxyKey: string, note: string): void {
+    if (this.disposed) return
+    // Bridge connections are opaque TLS tunnels, so only connection-level
+    // failures reach here; park the proxy on the short dead cooldown.
+    void this.report(proxyKey, 'dead', note)
+      .then(() => this.scheduleEmit())
+      .catch((error: unknown) => {
+        this.onLog?.(`oc-quota: could not record bridge failure for ${proxyKey}: ${errorMessage(error)}`)
+      })
+  }
+
+  private handleBridgeAllocation(_allocation: BridgeAllocation): void {
+    // Every new connection advances the cursor; coalesce panel/status updates
+    // so a chat opening many connections does not exceed the panel post budget.
+    this.scheduleEmit()
+  }
+
+  private scheduleEmit(): void {
+    if (this.disposed) return
+    const now = Date.now()
+    const elapsed = now - this.lastEmitAt
+    if (elapsed >= 750) {
+      this.lastEmitAt = now
+      this.emitChange()
+      return
+    }
+    if (this.emitTimer) return
+    this.emitTimer = setTimeout(() => {
+      this.emitTimer = null
+      if (this.disposed) return
+      this.lastEmitAt = Date.now()
+      this.emitChange()
+    }, 750 - elapsed)
+    this.emitTimer.unref?.()
+  }
+
+  private bridgeState(): BridgeView {
+    const state = this.bridge?.getState()
+    return state ? bridgeView(state) : bridgeDefaults(this.bridgePort)
+  }
+
   configure(options: {
     configDir?: string
     opencodePath?: string
     whenNoProxy?: WhenNoProxy
     probeCount?: number
+    bridgePort?: number
   }): PoolSnapshot {
     const nextDir = String(options.configDir ?? '').trim()
     const dirChanged = nextDir !== this.configDirInput
@@ -105,6 +226,13 @@ export class PoolService {
       this.whenNoProxy = options.whenNoProxy === 'direct' ? 'direct' : 'block'
     }
     if (options.probeCount !== undefined) this.probeCount = this.normalizeCount(options.probeCount)
+    if (options.bridgePort !== undefined) {
+      const nextPort = normalizeBridgePort(options.bridgePort)
+      if (nextPort !== this.bridgePort) {
+        this.bridgePort = nextPort
+        this.scheduleBridgeRestart()
+      }
+    }
     if (dirChanged) this.cursorValue = null
     this.refreshSync()
     return this.snapshot()
@@ -163,11 +291,15 @@ export class PoolService {
   }
 
   /**
-   * Pick the next ready proxy synchronously (the hook's fast path) and advance
-   * the in-memory cursor. The cursor is persisted asynchronously; never call
-   * this from outside the worker's hook without emitting a snapshot yourself.
+   * Pick the next ready proxy synchronously (used by the local bridge and the
+   * launch hook's fast path) and advance the in-memory cursor. The cursor is
+   * persisted asynchronously; callers that need the panel to notice should emit
+   * a snapshot themselves.
    */
-  pickSync(): { proxy: ProxyEntry } | { proxy: null; error: string } {
+  pickSync(exclude: ReadonlySet<string> | null = null): {
+    proxy: ProxyEntry | null
+    error: string | null
+  } {
     const cache = this.refreshSync()
     const count = cache.proxies.length
     if (!count) return { proxy: null, error: cache.error ?? 'proxy list is empty' }
@@ -177,13 +309,26 @@ export class PoolService {
     for (let offset = 0; offset < count; offset++) {
       const index = (start + offset) % count
       const proxy = cache.proxies[index]
+      if (exclude?.has(proxy.key)) continue
       if (isCooling(cache.state.entries[proxy.key], now)) continue
       this.cursorValue = (index + 1) % count
       cache.state.cursor = this.cursorValue
       this.scheduleCursorPersist()
-      return { proxy }
+      return { proxy, error: null }
     }
     return { proxy: null, error: 'no proxy ready (all cooling)' }
+  }
+
+  /** Read pool readiness for the launch hook without advancing the cursor. */
+  poolAvailability(): { ready: number; nextProxyKey: string | null; error: string | null } {
+    const cache = this.refreshSync()
+    const now = Date.now()
+    const summary = poolSummary(cache.state, cache.proxies, now)
+    return {
+      ready: summary.ready,
+      nextProxyKey: this.peekNextKey(cache, now),
+      error: cache.error
+    }
   }
 
   private peekNextKey(cache: PoolCache, now: number): string | null {
@@ -229,7 +374,8 @@ export class PoolService {
       proxies,
       assignments: this.assignments.map((entry) => ({ ...entry })),
       busy: { ...this.busy },
-      lastJob: this.lastJob ? { ...this.lastJob } : null
+      lastJob: this.lastJob ? { ...this.lastJob } : null,
+      bridge: this.bridgeState()
     }
   }
 
@@ -283,6 +429,8 @@ export class PoolService {
       this.cursorValue = index
       await this.persistCursor()
       this.refreshSync()
+      // Force live tunnels to reconnect so the next request uses the new proxy.
+      this.bridge?.closeTunnels()
       return { rotatedTo: proxy.key, snapshot: this.snapshot() }
     }
     throw new Error('no proxy ready to rotate to (all cooling)')
@@ -589,8 +737,16 @@ export class PoolService {
     }
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
     this.disposed = true
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer)
+      this.emitTimer = null
+    }
+    const bridge = this.bridge
+    this.bridge = null
+    if (bridge) await bridge.stop().catch(() => undefined)
+    await this.bridgeChain.catch(() => undefined)
     killAllProcesses()
   }
 }

@@ -25,6 +25,7 @@ export type AssignmentView = {
   agent: string
   proxyKey: string
   at: number
+  surface?: 'chat' | 'terminal'
 }
 
 export type JobView = {
@@ -36,6 +37,19 @@ export type JobView = {
   limited: number
   dead: number
   message?: string
+}
+
+export type BridgeView = {
+  listening: boolean
+  host: string
+  port: number
+  url: string
+  error: string | null
+  activeTunnels: number
+  totalTunnels: number
+  lastProxyKey: string | null
+  lastTarget: string | null
+  lastAt: number | null
 }
 
 export type PoolSnapshot = {
@@ -51,4 +65,5 @@ export type PoolSnapshot = {
   assignments: AssignmentView[]
   busy: { probe: boolean; scan: boolean }
   lastJob: JobView | null
+  bridge: BridgeView
 }

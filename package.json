@@ -1,9 +1,9 @@
 {
   "name": "orca-oc-quota",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Orca plugin: run new OpenCode terminals through an oc-quota proxy pool.",
+  "description": "Orca plugin: run OpenCode Chat UI and terminals through an oc-quota proxy pool via a local loopback bridge.",
   "license": "MIT",
   "scripts": {
     "test": "orca plugin test .",

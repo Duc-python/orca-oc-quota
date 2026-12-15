@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Card,
+  Code,
   Heading,
   plugin,
   read,
@@ -57,7 +58,7 @@ function jobText(job: JobView): string {
 async function doAction(
   label: string,
   action: () => Promise<PoolSnapshot>,
-  describe: (snap: PoolSnapshot) => string
+  describe: (snap: PoolSnapshot) => string | null
 ): Promise<void> {
   if (read(pending)) return
   set(pending, label)
@@ -65,7 +66,8 @@ async function doAction(
   try {
     const snap = await action()
     set(snapshot, snap)
-    set(notice, { tone: 'neutral', text: describe(snap) })
+    const text = describe(snap)
+    if (text) set(notice, { tone: 'neutral', text })
   } catch (error) {
     set(notice, { tone: 'danger', text: errorText(error) })
   } finally {
@@ -86,7 +88,7 @@ async function launchOpenCode(): Promise<void> {
   try {
     const answer = await plugin.request('pool.launch', {})
     set(snapshot, answer.snapshot)
-    set(notice, { tone: 'success', text: `Opened OpenCode in terminal ${answer.terminalId}` })
+    set(notice, { tone: 'success', text: `Opened OpenCode in Orca Chat UI (session ${answer.sessionId})` })
   } catch (error) {
     set(notice, { tone: 'danger', text: errorText(error) })
   } finally {
@@ -95,20 +97,16 @@ async function launchOpenCode(): Promise<void> {
 }
 
 function probe(count?: number | 'all'): void {
+  // Progress and results come from snapshot.lastJob / snapshot.busy; no sticky notice.
   void doAction(
     'probe',
     () => plugin.request('pool.probe', count === undefined ? {} : { count }),
-    (snap) =>
-      snap.busy.probe
-        ? `Probing ${snap.lastJob?.total ?? 0} proxies…`
-        : (snap.lastJob?.message ?? 'Probe finished')
+    () => null
   )
 }
 
 function scan(): void {
-  void doAction('scan', () => plugin.request('pool.scan'), (snap) =>
-    snap.busy.scan ? 'Scanning TCP reachability…' : (snap.lastJob?.message ?? 'Scan finished')
-  )
+  void doAction('scan', () => plugin.request('pool.scan'), () => null)
 }
 
 function reload(): void {
@@ -164,12 +162,25 @@ export default function Panel() {
     )
   }
 
-  const working = busy !== null || snap.busy.probe || snap.busy.scan
+  const working = busy !== null
+  const jobRunning = snap.busy.probe || snap.busy.scan
   const poolBadgeTone = snap.error || snap.pool.total === 0
     ? 'danger'
     : snap.pool.ready > 0
       ? 'success'
       : 'warning'
+  const bridgeBadgeTone = snap.bridge.listening ? 'success' : snap.bridge.error ? 'danger' : 'warning'
+  // Orca's per-agent Environment field parses space-separated NAME=VALUE entries.
+  const bridgeEnvText = [
+    `HTTPS_PROXY=${snap.bridge.url}`,
+    `HTTP_PROXY=${snap.bridge.url}`,
+    `ALL_PROXY=${snap.bridge.url}`,
+    `https_proxy=${snap.bridge.url}`,
+    `http_proxy=${snap.bridge.url}`,
+    `all_proxy=${snap.bridge.url}`,
+    'NO_PROXY=localhost,127.0.0.1,::1',
+    'no_proxy=localhost,127.0.0.1,::1'
+  ].join(' ')
 
   return (
     <Stack gap="md">
@@ -186,6 +197,37 @@ export default function Panel() {
         </Text>
       ) : null}
 
+      <Card>
+        <Stack gap="xs">
+          <Heading level={3}>Chat UI bridge</Heading>
+          <Row gap="xs" align="center" wrap>
+            <Badge tone={bridgeBadgeTone}>
+              {snap.bridge.listening ? 'Listening' : snap.bridge.error ? 'Error' : 'Starting'}
+            </Badge>
+            <Text weight="medium">{snap.bridge.url}</Text>
+          </Row>
+          {snap.bridge.error ? (
+            <Text tone="danger" size="sm">
+              {snap.bridge.error}
+            </Text>
+          ) : null}
+          <Text muted size="sm">
+            {`Orca Chat UI runs OpenCode over ACP and never triggers the terminal launch hook. Paste this line once into OpenCode's Environment in Orca Settings; Chat UI requests then use the pool, and Rotate proxy switches them to the next proxy.`}
+          </Text>
+          <Text muted size="xs">
+            Settings → Agents → OpenCode → Environment (space-separated entries):
+          </Text>
+          <Code block>{bridgeEnvText}</Code>
+          <Text muted size="xs">
+            {`Each new tunnel takes the next ready proxy. Active tunnels: ${snap.bridge.activeTunnels} · total: ${snap.bridge.totalTunnels}${
+              snap.bridge.lastProxyKey
+                ? ` · last: ${snap.bridge.lastProxyKey} → ${snap.bridge.lastTarget ?? ''}`
+                : ''
+            }`}
+          </Text>
+        </Stack>
+      </Card>
+
       <Card title="Next proxy">
         <Stack gap="xs">
           <Text weight="medium">{snap.nextProxyKey ?? 'No ready proxy'}</Text>
@@ -194,7 +236,7 @@ export default function Panel() {
               icon="refresh"
               disabled={working || snap.pool.ready === 0}
               onPress={rotate}
-              tooltip="Advance to the next ready proxy for the next OpenCode launch"
+              tooltip="Advance to the next ready proxy and reset active bridge tunnels so the next Chat UI or terminal request uses it"
             >
               Rotate proxy
             </Button>
@@ -203,7 +245,7 @@ export default function Panel() {
               icon="play"
               disabled={working}
               onPress={() => void launchOpenCode()}
-              tooltip="Open a new OpenCode terminal; the next ready proxy is injected by the launch hook"
+              tooltip="Open OpenCode in Orca Chat UI (structured chat) in the focused workspace, not a terminal. Chat UI uses the bridge once OpenCode's Environment has the bridge line."
             >
               Launch OpenCode through proxy
             </Button>
@@ -233,7 +275,7 @@ export default function Panel() {
           size="sm"
           variant="outline"
           icon="gauge"
-          disabled={working || snap.busy.probe || snap.busy.scan}
+          disabled={working || jobRunning}
           onPress={() => probe()}
         >
           Probe
@@ -241,7 +283,7 @@ export default function Panel() {
         <Button
           size="sm"
           variant="ghost"
-          disabled={working || snap.busy.probe || snap.busy.scan}
+          disabled={working || jobRunning}
           onPress={() => probe('all')}
         >
           Probe all
@@ -249,12 +291,12 @@ export default function Panel() {
         <Button
           size="sm"
           variant="ghost"
-          disabled={working || snap.busy.probe || snap.busy.scan}
+          disabled={working || jobRunning}
           onPress={scan}
         >
           Scan TCP
         </Button>
-        <Button size="sm" variant="ghost" disabled={busy !== null} onPress={reload}>
+        <Button size="sm" variant="ghost" disabled={working} onPress={reload}>
           Reload
         </Button>
       </Row>
@@ -317,14 +359,16 @@ export default function Panel() {
         <Heading level={3}>Recent OpenCode launches</Heading>
         {snap.assignments.length === 0 ? (
           <Text muted size="sm">
-            No OpenCode launch has used a proxy in this worker session yet.
+            No OpenCode launch has used the bridge in this worker session yet.
           </Text>
         ) : null}
         {snap.assignments.map((assignment, index) => (
           <Text key={`${assignment.at}-${index}`} size="xs">
             {`${assignment.proxyKey} → ${assignment.agent}${
               assignment.terminalId ? ` (${assignment.terminalId})` : ''
-            }${assignment.workspaceId ? ` · ${assignment.workspaceId}` : ''}`}
+            }${assignment.surface === 'chat' ? ' · Chat UI' : ''}${
+              assignment.workspaceId ? ` · ${assignment.workspaceId}` : ''
+            }`}
           </Text>
         ))}
       </Stack>

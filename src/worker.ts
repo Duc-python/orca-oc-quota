@@ -1,5 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { PoolService } from './pool-service'
+import { launchAgentChat } from './chat-launch'
 import { NO_PROXY } from './ocp/probe-utils'
 import type { PoolSnapshot, WhenNoProxy } from './types'
 
@@ -8,6 +9,7 @@ type PluginSettings = {
   opencodePath: string
   whenNoProxy: WhenNoProxy
   probeCount: number
+  bridgePort: number
 }
 
 let activeService: PoolService | null = null
@@ -21,17 +23,23 @@ async function readSettings(orca: OrcaWorkerApi): Promise<PluginSettings> {
   const probeCount = typeof raw.probeCount === 'number' && Number.isFinite(raw.probeCount)
     ? Math.max(1, Math.min(1000, Math.trunc(raw.probeCount)))
     : 10
+  const rawPort = typeof raw.bridgePort === 'number' && Number.isFinite(raw.bridgePort)
+    ? Math.trunc(raw.bridgePort)
+    : 43128
+  const bridgePort = rawPort === 0 ? 0 : Math.max(1024, Math.min(65535, rawPort))
   return {
     configDir: typeof raw.configDir === 'string' ? raw.configDir.trim() : '',
     opencodePath: typeof raw.opencodePath === 'string' ? raw.opencodePath.trim() : '',
     whenNoProxy: raw.whenNoProxy === 'direct' ? 'direct' : 'block',
-    probeCount
+    probeCount,
+    bridgePort
   }
 }
 
-export function deactivate(): void {
-  activeService?.dispose()
+export async function deactivate(): Promise<void> {
+  const service = activeService
   activeService = null
+  await service?.dispose()
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -42,6 +50,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     opencodePath: settings.opencodePath,
     whenNoProxy: settings.whenNoProxy,
     probeCount: settings.probeCount,
+    bridgePort: settings.bridgePort,
     onLog: (message) => orca.log(message)
   })
   activeService = service
@@ -61,13 +70,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const tooltip = [
       `oc-quota: ${ready} ready, ${limited} limited, ${dead} dead/cooling`,
       snap.nextProxyKey ? `next: ${snap.nextProxyKey}` : 'no proxy ready',
+      snap.bridge.listening ? `bridge: ${snap.bridge.url}` : snap.bridge.error,
       snap.busy.probe ? 'probing' : snap.busy.scan ? 'scanning' : null,
       snap.error ? snap.error : null
     ]
       .filter((part): part is string => Boolean(part))
       .join(' — ')
+    // The host rejects status bar tooltips longer than 256 characters.
+    const shortTooltip = tooltip.length > 256 ? `${tooltip.slice(0, 255)}…` : tooltip
     try {
-      await orca.host.call('statusBar.update', { id: 'pool', text, tone, tooltip })
+      await orca.host.call('statusBar.update', { id: 'pool', text, tone, tooltip: shortTooltip })
     } catch {
       // Status bar updates are best effort; the panel still shows the state.
     }
@@ -91,13 +103,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void updateStatusBar(snap)
   }
 
-  // ---- Hook: inject the next proxy env into fresh OpenCode terminal launches ----
+  // ---- Hook: point fresh OpenCode terminal launches at the local bridge ----
   orca.hooks.on('agent.launch.before', (event, next) => {
     if (event.agent !== 'opencode' && event.agent !== 'opencode2') return
 
-    const result = service.pickSync()
-    if (!result.proxy) {
-      const reason = result.error
+    const availability = service.poolAvailability()
+    if (availability.ready === 0) {
+      const reason = availability.error ?? 'no proxy ready (all cooling)'
       if (settings.whenNoProxy === 'direct') {
         orca.log(`oc-quota: ${reason}; launching ${event.agent} directly`)
         return next(event)
@@ -108,35 +120,58 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    const proxy = result.proxy
+    const bridge = service.snapshot().bridge
+    if (!bridge.listening) {
+      const reason = bridge.error ?? 'bridge is not listening'
+      if (settings.whenNoProxy === 'direct') {
+        orca.log(`oc-quota: ${reason}; launching ${event.agent} directly`)
+        return next(event)
+      }
+      orca.log(`oc-quota: ${reason}; blocking ${event.agent} launch`)
+      return {
+        deny: `Local oc-quota bridge is unavailable (${reason}). Free port ${settings.bridgePort} or change the bridge port in Settings.`
+      }
+    }
+
     const env: Record<string, string> = {
       ...event.env,
-      HTTP_PROXY: proxy.url,
-      HTTPS_PROXY: proxy.url,
-      ALL_PROXY: proxy.url,
-      http_proxy: proxy.url,
-      https_proxy: proxy.url,
-      all_proxy: proxy.url,
+      HTTP_PROXY: bridge.url,
+      HTTPS_PROXY: bridge.url,
+      ALL_PROXY: bridge.url,
+      http_proxy: bridge.url,
+      https_proxy: bridge.url,
+      all_proxy: bridge.url,
       NO_PROXY,
       no_proxy: NO_PROXY
     }
 
+    // The bridge picks the next ready proxy when OpenCode opens its first
+    // connection; the hook only records which proxy is queued for it.
     service.recordAssignment({
       terminalId: event.terminalId ?? null,
       workspaceId: event.workspaceId,
       workspaceKind: event.workspaceKind,
       agent: event.agent,
-      proxyKey: proxy.key,
-      at: Date.now()
+      proxyKey: availability.nextProxyKey ?? 'next ready proxy',
+      at: Date.now(),
+      surface: 'terminal'
     })
-    orca.log(`oc-quota: ${event.agent} launch using proxy ${proxy.key}`)
+    orca.log(
+      `oc-quota: ${event.agent} launch via bridge ${bridge.url} (next proxy ${availability.nextProxyKey ?? 'auto'})`
+    )
     queueMicrotask(() => service.emitChange())
     return next({ ...event, env })
   })
 
   // ---- Settings changes ----
   orca.settings.onDidChange(({ key }) => {
-    if (key !== 'configDir' && key !== 'opencodePath' && key !== 'whenNoProxy' && key !== 'probeCount') {
+    if (
+      key !== 'configDir' &&
+      key !== 'opencodePath' &&
+      key !== 'whenNoProxy' &&
+      key !== 'probeCount' &&
+      key !== 'bridgePort'
+    ) {
       return
     }
     void (async () => {
@@ -146,7 +181,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           configDir: settings.configDir,
           opencodePath: settings.opencodePath,
           whenNoProxy: settings.whenNoProxy,
-          probeCount: settings.probeCount
+          probeCount: settings.probeCount,
+          bridgePort: settings.bridgePort
         })
         await publish(snap)
       } catch (error) {
@@ -198,11 +234,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!workspaceId) {
       throw new Error('No focused workspace. Open a workspace before launching OpenCode.')
     }
-    const { terminalId } = await orca.host.call('agent.launch', { workspaceId, agent })
+    const availability = service.poolAvailability()
+    if (settings.whenNoProxy === 'block') {
+      if (availability.ready === 0) {
+        const reason = availability.error ?? 'no proxy ready (all cooling)'
+        throw new Error(`No ready oc-quota proxy (${reason}). Add proxies, wait for cooldowns, or set whenNoProxy to direct.`)
+      }
+      const bridge = service.snapshot().bridge
+      if (!bridge.listening) {
+        const reason = bridge.error ?? 'bridge is not listening'
+        throw new Error(`Local oc-quota bridge is unavailable (${reason}). Free port ${settings.bridgePort} or change the bridge port in Settings.`)
+      }
+    }
+    const launched = await launchAgentChat({ agent, workspaceId })
+    service.recordAssignment({
+      terminalId: null,
+      workspaceId,
+      workspaceKind: null,
+      agent,
+      proxyKey: availability.nextProxyKey ?? 'next ready proxy',
+      at: Date.now(),
+      surface: 'chat'
+    })
     const snapshot = service.snapshot()
     await publish(snapshot)
-    orca.log(`oc-quota: launched ${agent} in terminal ${terminalId}`)
-    return { terminalId, snapshot }
+    orca.log(
+      `oc-quota: opened ${agent} in Chat UI (session ${launched.sessionId}, queued proxy ${availability.nextProxyKey ?? 'auto'})`
+    )
+    return { sessionId: launched.sessionId, handle: launched.handle, snapshot }
   })
 
   // ---- Commands (palette + status bar click) ----

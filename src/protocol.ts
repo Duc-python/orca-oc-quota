@@ -1,10 +1,11 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 import type { PoolSnapshot, ReportStatus } from './types'
 
-export type { AssignmentView, JobView, PoolSnapshot, PoolSummary, ProxyView, ReportStatus, WhenNoProxy } from './types'
+export type { AssignmentView, BridgeView, JobView, PoolSnapshot, PoolSummary, ProxyView, ReportStatus, WhenNoProxy } from './types'
 
 export type LaunchAnswer = {
-  terminalId: string
+  sessionId: string
+  handle: string
   snapshot: PoolSnapshot
 }
 
@@ -22,7 +23,7 @@ declare module 'orca' {
     'pool.probe': { input: { count?: number | 'all' }; output: PoolSnapshot }
     /** Start a TCP reachability scan of every proxy in the background. */
     'pool.scan': { output: PoolSnapshot }
-    /** Launch OpenCode in the focused workspace; agent.launch.before injects the next proxy. */
+    /** Open OpenCode in Orca Chat UI (structured ACP) in the focused workspace. */
     'pool.launch': { input: { agent?: 'opencode' | 'opencode2' }; output: LaunchAnswer }
   }
   interface PluginPanelEvents {

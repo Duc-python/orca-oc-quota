@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "oc-quota-pool",
   "name": "oc-quota Pool",
-  "version": "0.1.0",
-  "description": "Run new OpenCode terminals through an oc-quota proxy pool. Adds a status bar item and a panel to rotate the next proxy, launch OpenCode, probe TCP/model reachability and report proxy status.",
+  "version": "0.2.0",
+  "description": "Run OpenCode through an oc-quota proxy pool via a local loopback bridge. Orca Chat UI and new terminals share the pool; the panel rotates the next proxy, launches OpenCode, probes reachability and reports proxy status.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -82,6 +82,15 @@
         "default": 10,
         "minimum": 1,
         "maximum": 1000
+      },
+      {
+        "key": "bridgePort",
+        "title": "Local bridge port",
+        "description": "Loopback port of the local proxy bridge used by Orca Chat UI (structured ACP) and terminal launches. Point OpenCode's Environment at http://127.0.0.1:<port> using the line shown in the panel.",
+        "type": "integer",
+        "default": 43128,
+        "minimum": 1024,
+        "maximum": 65535
       }
     ]
   },
