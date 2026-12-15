@@ -75,7 +75,8 @@ HTTPS and `wss://` connections are relayed as opaque `CONNECT` tunnels.
 Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in English.
 
 - **Chat UI bridge** shows whether the loopback bridge is `Listening` (with its URL), `Starting`
-  or `Error`, the copy-ready Environment line for OpenCode, and live counters: active tunnels,
+  or `Error`, the copy-ready Environment line for OpenCode (with a **Copy Environment line**
+  button), and live counters: active tunnels,
   total tunnels and the last proxy → target pair. It never shows upstream proxy URLs or
   credentials.
 - **Next proxy** shows the proxy key the next bridge connection will use (never a URL or

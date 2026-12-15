@@ -22,6 +22,8 @@ const snapshot = atom<PoolSnapshot | null>(null)
 const pending = atom<string | null>(null)
 /** A short message for the last action. */
 const notice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; text: string } | null>(null)
+/** Feedback for the Environment line copy button. */
+const copyState = atom<{ tone: 'success' | 'danger'; text: string } | null>(null)
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -79,6 +81,30 @@ function rotate(): void {
   void doAction('rotate', () => plugin.request('pool.rotate'), (snap) =>
     snap.nextProxyKey ? `Next proxy rotated to ${snap.nextProxyKey}` : 'No ready proxy to rotate to'
   )
+}
+
+async function copyBridgeEnv(text: string): Promise<void> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else if (typeof document !== 'undefined') {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      const copied = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+      area.remove()
+      if (!copied) throw new Error('copy was refused')
+    } else {
+      throw new Error('clipboard is not available')
+    }
+    set(copyState, { tone: 'success', text: 'Copied to clipboard.' })
+  } catch {
+    set(copyState, { tone: 'danger', text: 'Copy failed — select the line and copy it manually.' })
+  }
 }
 
 async function launchOpenCode(): Promise<void> {
@@ -142,6 +168,7 @@ export default function Panel() {
   const snap = read(snapshot)
   const busy = read(pending)
   const message = read(notice)
+  const copied = read(copyState)
 
   if (!snap) {
     return (
@@ -214,6 +241,21 @@ export default function Panel() {
             Settings → Agents → expand the OpenCode row → Environment (replace the field, press Enter):
           </Text>
           <Code block>{bridgeEnvText}</Code>
+          <Row gap="xs" align="center" wrap>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="copy"
+              onPress={() => void copyBridgeEnv(bridgeEnvText)}
+            >
+              Copy Environment line
+            </Button>
+            {copied ? (
+              <Text size="xs" tone={copied.tone}>
+                {copied.text}
+              </Text>
+            ) : null}
+          </Row>
           <Text muted size="xs">
             {`Each new tunnel takes the next ready proxy. Active tunnels: ${snap.bridge.activeTunnels} · total: ${snap.bridge.totalTunnels}${
               snap.bridge.lastProxyKey
