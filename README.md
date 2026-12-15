@@ -56,13 +56,17 @@ orca plugin dev watch .
 Orca runs structured **Chat UI** agents over ACP, outside the `agent.launch.before` hook, and
 the plugin API cannot write Orca's global settings or `agentDefaultEnv`. Choose one of:
 
-1. Open the **oc-quota Pool** panel, copy the line in the **Chat UI bridge** card and paste it
-   into **Orca Settings → Agents → OpenCode → Environment** (space-separated `NAME=VALUE`
-   entries). The line sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, their lowercase forms and
+1. Open the **oc-quota Pool** panel and copy the line in the **Chat UI bridge** card. In Orca open
+   **Settings → Agents**, expand the **OpenCode** row and paste the line into its **Environment**
+   field (space-separated `NAME=VALUE` tokens), then press **Enter** (or leave the field) so Orca
+   saves it. The line sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, their lowercase forms and
    `NO_PROXY` to `localhost,127.0.0.1,::1` for the OpenCode chat process. Re-paste it if you
    change the **Local bridge port** setting.
 2. Or set Orca's global **HTTP proxy URL** (`httpProxyUrl`) to the bridge URL shown in the card
    (`http://127.0.0.1:43128` by default).
+
+Orca only reads this setting for chat processes started **after** it is saved: close an already
+open chat tab and launch a new chat (or restart the Chat UI session) to pick up the bridge.
 
 HTTPS and `wss://` connections are relayed as opaque `CONNECT` tunnels.
 
@@ -230,9 +234,11 @@ Supported schemes are `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5
 - **Bridge card shows `Error` / "bridge port 43128 is already in use"** — another process (or a
   second Orca window with this plugin) owns the port. Set a different **Local bridge port** in
   Settings and paste the updated Environment line into OpenCode's Environment.
-- **Chat UI still bypasses the pool** — make sure OpenCode's Environment in Orca Settings contains
-  the bridge line (or that Orca's global HTTP proxy URL is the bridge URL), then start a new chat
-  session so the ACP process is spawned with the new environment.
+- **Chat UI still bypasses the pool** — open **Settings → Agents**, expand **OpenCode** and make
+  sure its **Environment** field contains the bridge line (press Enter to save), or set Orca's
+  global HTTP proxy URL to the bridge URL. Then start a new chat session so the ACP process is
+  spawned with the new environment. In the panel, **Active tunnels** / **total** must rise when
+  the chat makes a request; `total: 0` means its traffic never reached the bridge.
 - **"The Orca CLI (\"orca\") was not found on PATH"** — the worker could not find `orca.exe` /
   `orca`; make sure Orca's `resources/bin` directory is on `PATH` or set `OCP_ORCA_CLI` to the
   executable.

@@ -212,10 +212,10 @@ export default function Panel() {
             </Text>
           ) : null}
           <Text muted size="sm">
-            {`Orca Chat UI runs OpenCode over ACP and never triggers the terminal launch hook. Paste this line once into OpenCode's Environment in Orca Settings; Chat UI requests then use the pool, and Rotate proxy switches them to the next proxy.`}
+            {`Orca Chat UI runs OpenCode over ACP and never triggers the terminal launch hook, so it only uses the pool after this one-time setting. Orca does not let plugins write it for you.`}
           </Text>
           <Text muted size="xs">
-            Settings → Agents → OpenCode → Environment (space-separated entries):
+            Settings → Agents → expand the OpenCode row → Environment (replace the field, press Enter):
           </Text>
           <Code block>{bridgeEnvText}</Code>
           <Text muted size="xs">

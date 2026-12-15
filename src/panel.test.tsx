@@ -82,7 +82,7 @@ test('panel shows the pool, Chat UI bridge, recent launch and English proxy cont
   assert.ok(view.find({ text: 'Chat UI bridge' }))
   assert.ok(view.find({ text: 'Listening' }))
   assert.ok(view.find({ text: 'http://127.0.0.1:43128' }))
-  assert.ok(view.find({ text: /Settings → Agents → OpenCode → Environment/ }))
+  assert.ok(view.find({ text: /Agents → expand the OpenCode row → Environment/ }))
   assert.ok(view.find({ text: /HTTPS_PROXY=http:\/\/127\.0\.0\.1:43128 HTTP_PROXY=/ }))
   assert.ok(view.find({ text: /Active tunnels: 1 · total: 4 · last: 127\.0\.0\.1:18081 → opencode\.ai:443/ }))
   assert.ok(view.find({ role: 'button', text: 'Rotate proxy' }))
