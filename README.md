@@ -234,6 +234,11 @@ Supported schemes are `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5
 - **Bridge card shows `Error` / "bridge port 43128 is already in use"** — another process (or a
   second Orca window with this plugin) owns the port. Set a different **Local bridge port** in
   Settings and paste the updated Environment line into OpenCode's Environment.
+- **Chat fails with "OpenCode stopped before it finished starting … Unexpected positional argument:
+  \'acp\'"** — the **Command** override for OpenCode (or OpenCode 2) holds `opencode acp` /
+  `opencode2 acp`. Orca appends the ACP argument itself, so the override must be cleared
+  (**Reset** / empty) to use the stock command. The bridge settings belong in the **Environment**
+  field further down the same expanded row, not in **Command** or **Arguments**.
 - **Chat UI still bypasses the pool** — open **Settings → Agents**, expand **OpenCode** and make
   sure its **Environment** field contains the bridge line (press Enter to save), or set Orca's
   global HTTP proxy URL to the bridge URL. Then start a new chat session so the ACP process is
