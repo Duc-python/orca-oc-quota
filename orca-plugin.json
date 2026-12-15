@@ -1,0 +1,99 @@
+{
+  "manifestVersion": 2,
+  "id": "oc-quota-pool",
+  "name": "oc-quota Pool",
+  "version": "0.1.0",
+  "description": "Run new OpenCode terminals through an oc-quota proxy pool. Adds a status bar item and a panel to rotate the next proxy, launch OpenCode, probe TCP/model reachability and report proxy status.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "hooks": [
+      {
+        "event": "agent.launch.before",
+        "onError": "deny"
+      }
+    ],
+    "commands": [
+      {
+        "id": "ocpool.probe",
+        "title": "oc-quota: Probe proxies"
+      },
+      {
+        "id": "ocpool.rotate",
+        "title": "oc-quota: Rotate proxy"
+      },
+      {
+        "id": "ocpool.reload",
+        "title": "oc-quota: Reload pool"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "pool",
+        "text": "ocp",
+        "icon": "globe",
+        "tone": "neutral",
+        "tooltip": "oc-quota pool — click to probe",
+        "command": "ocpool.probe"
+      }
+    ],
+    "panels": [
+      {
+        "id": "oc-quota-pool",
+        "title": "oc-quota Pool",
+        "icon": "globe",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "configDir",
+        "title": "oc-quota config directory",
+        "description": "Folder holding config.json, proxies.txt and state.json. Leave empty for ~/.config/ocp.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "opencodePath",
+        "title": "OpenCode binary for probe",
+        "description": "Path to the opencode executable used by Probe. Leave empty to use oc-quota's configured binary or auto-detect it.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "whenNoProxy",
+        "title": "When no proxy is ready",
+        "description": "Block OpenCode launches, or let them run directly without a proxy.",
+        "type": "string",
+        "enum": ["block", "direct"],
+        "enumLabels": ["Block launch", "Run directly"],
+        "default": "block"
+      },
+      {
+        "key": "probeCount",
+        "title": "Probe count",
+        "description": "How many ready proxies the status bar / Probe button checks. Up to 1000.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 1000
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ]
+}

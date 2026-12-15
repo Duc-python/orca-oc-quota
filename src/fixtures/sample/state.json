@@ -1,0 +1,11 @@
+{
+  "cursor": 0,
+  "entries": {
+    "192.0.2.11:8080": {
+      "status": "limited",
+      "until": 4102444800000,
+      "note": "free limit",
+      "last": 1700000000000
+    }
+  }
+}

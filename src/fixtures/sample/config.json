@@ -1,0 +1,5 @@
+{
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "limitCooldownMin": 360,
+  "deadCooldownMin": 15
+}
