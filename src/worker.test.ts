@@ -275,7 +275,7 @@ test('Rotate proxy advances and persists the next proxy; report updates cooldown
   }
 })
 
-test('bridge traffic uses the next ready proxy and Rotate resets live tunnels', async () => {
+test('bridge sticks one tab to one proxy and Rotate resets tunnels to the next proxy', async () => {
   const upstreamA = await startFakeHttpProxy()
   const upstreamB = await startFakeHttpProxy()
   const keyA = `127.0.0.1:${upstreamA.port}`
@@ -292,7 +292,7 @@ test('bridge traffic uses the next ready proxy and Rotate resets live tunnels', 
     })
     const bridgeUrl = first.bridge.url
 
-    // First new connection takes A (the next ready proxy).
+    // First new connection takes A (the next ready proxy) and sticks to it.
     const t1 = await openBridgeTunnel(bridgeUrl, 'api.example.com:443')
     assert.match(t1.status, /^HTTP\/1\.1 200 /)
     t1.write('chat-1')
@@ -311,25 +311,29 @@ test('bridge traffic uses the next ready proxy and Rotate resets live tunnels', 
     assert.equal(snap.bridge.lastProxyKey, keyA)
     assert.equal(snap.bridge.lastTarget, 'api.example.com:443')
     assert.equal(snap.bridge.activeTunnels, 1)
-    assert.equal(snap.nextProxyKey, keyB)
+    assert.equal(snap.nextProxyKey, keyA)
 
-    // Second connection advances to B.
+    // A second connection from the same chat tab reuses A instead of burning
+    // another proxy; the cursor stays on A.
     const t2 = await openBridgeTunnel(bridgeUrl, 'models.example.com:443')
     assert.match(t2.status, /^HTTP\/1\.1 200 /)
     t2.write('chat-2')
     assert.equal(await t2.nextData(), 'chat-2')
-    assert.equal(upstreamB.requests.length, 1)
+    assert.equal(upstreamA.requests.length, 2)
+    assert.equal(upstreamA.requests[1].target, 'models.example.com:443')
+    assert.equal(upstreamB.requests.length, 0)
     snap = await waitFor(async () => {
       const current: PoolSnapshot = await worker!.request('pool.status')
       assert.equal(current.bridge.totalTunnels, 2)
       return current
     })
-    assert.equal(snap.bridge.lastProxyKey, keyB)
+    assert.equal(snap.bridge.lastProxyKey, keyA)
     assert.equal(snap.bridge.activeTunnels, 2)
     assert.equal(snap.nextProxyKey, keyA)
+    assert.equal(JSON.parse(fs.readFileSync(fixture.stateFile, 'utf8')).cursor, 0)
 
-    // Rotate skips A (currently next) and points the next connection at B;
-    // live tunnels are reset so the next request reconnects through B.
+    // Rotate moves the sticky pointer past A to B and resets live tunnels so
+    // the next request of the same chat reconnects through B.
     const rotated: PoolSnapshot = await worker.request('pool.rotate')
     assert.equal(rotated.nextProxyKey, keyB)
     assert.equal(rotated.bridge.activeTunnels, 0)
@@ -343,15 +347,31 @@ test('bridge traffic uses the next ready proxy and Rotate resets live tunnels', 
     const t3 = await openBridgeTunnel(bridgeUrl, 'chat.example.com:443')
     t3.write('after-rotate')
     assert.equal(await t3.nextData(), 'after-rotate')
-    assert.equal(upstreamA.requests.length, 1)
-    assert.equal(upstreamB.requests.length, 2)
+    assert.equal(upstreamA.requests.length, 2)
+    assert.equal(upstreamB.requests.length, 1)
     snap = await waitFor(async () => {
       const current: PoolSnapshot = await worker!.request('pool.status')
       assert.equal(current.bridge.totalTunnels, 3)
       return current
     })
     assert.equal(snap.bridge.lastProxyKey, keyB)
-    assert.equal(snap.nextProxyKey, keyA)
+    assert.equal(snap.nextProxyKey, keyB)
+
+    // Connections after the rotate keep sticking to B as well.
+    const t4 = await openBridgeTunnel(bridgeUrl, 'api.example.com:443')
+    assert.match(t4.status, /^HTTP\/1\.1 200 /)
+    t4.write('still-b')
+    assert.equal(await t4.nextData(), 'still-b')
+    assert.equal(upstreamA.requests.length, 2)
+    assert.equal(upstreamB.requests.length, 2)
+    snap = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.bridge.totalTunnels, 4)
+      return current
+    })
+    assert.equal(snap.bridge.lastProxyKey, keyB)
+    assert.equal(snap.nextProxyKey, keyB)
+    assert.equal(JSON.parse(fs.readFileSync(fixture.stateFile, 'utf8')).cursor, 1)
 
     // Upstream proxy URLs and credentials never reach snapshots, logs or panel posts.
     assert.equal(JSON.stringify(snap).includes('user:pass'), false)
@@ -359,7 +379,9 @@ test('bridge traffic uses the next ready proxy and Rotate resets live tunnels', 
     assert.equal(JSON.stringify(worker.posts).includes('user:pass'), false)
     assert.ok(worker.logs.some((line) => line.includes(`${keyA} → api.example.com:443`)))
     t3.close()
+    t4.close()
     await t3.closed
+    await t4.closed
   } finally {
     await worker?.deactivate()
     fixture.cleanup()
@@ -402,6 +424,7 @@ test('bridge marks an unreachable upstream dead and fails over to the next ready
     assert.match(dead?.note ?? '', /^bridge: /)
     assert.equal(snap.bridge.lastProxyKey, goodKey)
     assert.equal(snap.bridge.lastTarget, 'example.com:443')
+    assert.equal(snap.nextProxyKey, goodKey)
     tunnel.close()
     await tunnel.closed
   } finally {

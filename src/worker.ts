@@ -145,8 +145,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       no_proxy: NO_PROXY
     }
 
-    // The bridge picks the next ready proxy when OpenCode opens its first
-    // connection; the hook only records which proxy is queued for it.
+    // Connections from an open OpenCode chat stick to one ready proxy until
+    // Rotate proxy or a failure moves the bridge to the next ready proxy; the
+    // hook only records which proxy is queued for it.
     service.recordAssignment({
       terminalId: event.terminalId ?? null,
       workspaceId: event.workspaceId,

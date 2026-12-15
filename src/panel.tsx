@@ -257,7 +257,7 @@ export default function Panel() {
             ) : null}
           </Row>
           <Text muted size="xs">
-            {`Each new tunnel takes the next ready proxy. Active tunnels: ${snap.bridge.activeTunnels} · total: ${snap.bridge.totalTunnels}${
+            {`Open chats stick to one proxy until you rotate or it fails. Active tunnels: ${snap.bridge.activeTunnels} · total: ${snap.bridge.totalTunnels}${
               snap.bridge.lastProxyKey
                 ? ` · last: ${snap.bridge.lastProxyKey} → ${snap.bridge.lastTarget ?? ''}`
                 : ''

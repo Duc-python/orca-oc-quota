@@ -111,6 +111,7 @@ export class PoolService {
   private readonly onLog?: (message: string) => void
   private cache: PoolCache | null = null
   private cursorValue: number | null = null
+  private bridgeProxyKey: string | null = null
   private assignments: AssignmentView[] = []
   private busy = { probe: false, scan: false }
   private lastJob: JobView | null = null
@@ -149,7 +150,7 @@ export class PoolService {
 
         const bridge = new PoolBridge({
           port: this.bridgePort,
-          pickProxy: (exclude) => this.pickSync(exclude),
+          pickProxy: (exclude) => this.pickBridgeProxy(exclude),
           directWhenEmpty: () => this.whenNoProxy === 'direct',
           onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
           onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
@@ -172,6 +173,8 @@ export class PoolService {
 
   private handleBridgeFailure(proxyKey: string, note: string): void {
     if (this.disposed) return
+    // Let the next attempt pick a fresh proxy instead of retrying this one.
+    if (this.bridgeProxyKey === proxyKey) this.bridgeProxyKey = null
     // Bridge connections are opaque TLS tunnels, so only connection-level
     // failures reach here; park the proxy on the short dead cooldown.
     void this.report(proxyKey, 'dead', note)
@@ -182,8 +185,9 @@ export class PoolService {
   }
 
   private handleBridgeAllocation(_allocation: BridgeAllocation): void {
-    // Every new connection advances the cursor; coalesce panel/status updates
-    // so a chat opening many connections does not exceed the panel post budget.
+    // Connections reuse the bridge's current proxy, so an allocation usually
+    // leaves the cursor unchanged; emit a coalesced update for the tunnel
+    // counters and any failover pick that did move the cursor.
     this.scheduleEmit()
   }
 
@@ -233,7 +237,10 @@ export class PoolService {
         this.scheduleBridgeRestart()
       }
     }
-    if (dirChanged) this.cursorValue = null
+    if (dirChanged) {
+      this.cursorValue = null
+      this.bridgeProxyKey = null
+    }
     this.refreshSync()
     return this.snapshot()
   }
@@ -291,12 +298,13 @@ export class PoolService {
   }
 
   /**
-   * Pick the next ready proxy synchronously (used by the local bridge and the
-   * launch hook's fast path) and advance the in-memory cursor. The cursor is
-   * persisted asynchronously; callers that need the panel to notice should emit
-   * a snapshot themselves.
+   * Pick the proxy for a new bridge connection. An open chat or terminal keeps
+   * its connections on one sticky proxy so a single tab does not burn through
+   * the pool; the sticky proxy only changes on Rotate, Reload, or when that
+   * proxy cools down / fails (then the next ready proxy is picked and the
+   * cursor stays on it). The cursor is persisted asynchronously.
    */
-  pickSync(exclude: ReadonlySet<string> | null = null): {
+  private pickBridgeProxy(exclude: ReadonlySet<string> | null = null): {
     proxy: ProxyEntry | null
     error: string | null
   } {
@@ -305,14 +313,23 @@ export class PoolService {
     if (!count) return { proxy: null, error: cache.error ?? 'proxy list is empty' }
 
     const now = Date.now()
+    if (this.bridgeProxyKey && !exclude?.has(this.bridgeProxyKey)) {
+      const sticky = cache.proxies.find((entry) => entry.key === this.bridgeProxyKey)
+      if (sticky && !isCooling(cache.state.entries[sticky.key], now)) {
+        return { proxy: sticky, error: null }
+      }
+    }
+
     const start = ((Math.trunc(this.cursorValue ?? 0) % count) + count) % count
     for (let offset = 0; offset < count; offset++) {
       const index = (start + offset) % count
       const proxy = cache.proxies[index]
       if (exclude?.has(proxy.key)) continue
       if (isCooling(cache.state.entries[proxy.key], now)) continue
-      this.cursorValue = (index + 1) % count
-      cache.state.cursor = this.cursorValue
+      // The cursor stays on the active sticky proxy; Rotate advances past it.
+      this.cursorValue = index
+      cache.state.cursor = index
+      this.bridgeProxyKey = proxy.key
       this.scheduleCursorPersist()
       return { proxy, error: null }
     }
@@ -334,6 +351,10 @@ export class PoolService {
   private peekNextKey(cache: PoolCache, now: number): string | null {
     const count = cache.proxies.length
     if (!count) return null
+    if (this.bridgeProxyKey) {
+      const sticky = cache.proxies.find((entry) => entry.key === this.bridgeProxyKey)
+      if (sticky && !isCooling(cache.state.entries[sticky.key], now)) return sticky.key
+    }
     const start = ((Math.trunc(this.cursorValue ?? 0) % count) + count) % count
     for (let offset = 0; offset < count; offset++) {
       const index = (start + offset) % count
@@ -396,11 +417,15 @@ export class PoolService {
   async reload(): Promise<PoolSnapshot> {
     await this.persistChain
     this.cursorValue = null
+    this.bridgeProxyKey = null
     this.refreshSync()
     return this.snapshot()
   }
 
-  /** Move the next-proxy pointer to the next ready proxy and persist the cursor. */
+  /**
+   * Point the bridge (and the next launch) at the next ready proxy, persist
+   * the cursor and drop live tunnels so existing chats reconnect through it.
+   */
   async rotate(): Promise<{ rotatedTo: string; snapshot: PoolSnapshot }> {
     const cache = this.refreshSync()
     const count = cache.proxies.length
@@ -409,9 +434,9 @@ export class PoolService {
     const now = Date.now()
     const start = ((Math.trunc(this.cursorValue ?? 0) % count) + count) % count
 
-    // Find the proxy currently pointed at (the next launch's proxy), then the
-    // next ready proxy after it. Setting cursorValue to that index makes it the
-    // new "next proxy" for peekNextKey() and pickSync().
+    // The proxy currently pointed at (sticky for the bridge, or the next
+    // launch's proxy), then the next ready proxy after it. The cursor is kept
+    // on the active proxy, so rotatedTo's index becomes the new cursor.
     let currentIndex = -1
     for (let offset = 0; offset < count; offset++) {
       const index = (start + offset) % count
@@ -427,6 +452,7 @@ export class PoolService {
       const proxy = cache.proxies[index]
       if (isCooling(cache.state.entries[proxy.key], now)) continue
       this.cursorValue = index
+      this.bridgeProxyKey = proxy.key
       await this.persistCursor()
       this.refreshSync()
       // Force live tunnels to reconnect so the next request uses the new proxy.

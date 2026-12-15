@@ -79,12 +79,14 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
   button), and live counters: active tunnels,
   total tunnels and the last proxy → target pair. It never shows upstream proxy URLs or
   credentials.
-- **Next proxy** shows the proxy key the next bridge connection will use (never a URL or
-  credentials).
-- **Rotate proxy** advances the next-proxy pointer to the next ready (not cooling) proxy,
-  persists the cursor to `state.json` under the state lock, and **closes active bridge tunnels**
-  so the next Chat UI or terminal request reconnects through the new proxy. It updates the Next
-  proxy card and the status bar.
+- **Next proxy** shows the proxy key the next bridge connection will use — the sticky proxy
+  currently serving open chats/terminals, or the next ready proxy before the first connection
+  (never a URL or credentials).
+- **Rotate proxy** advances the pointer from the sticky proxy to the next ready (not cooling)
+  proxy, persists the cursor to `state.json` under the state lock, and **closes active bridge
+  tunnels** so the next Chat UI or terminal request reconnects through the new proxy. It updates
+  the Next proxy card and the status bar. A single chat tab normally uses only this one sticky
+  proxy for all of its connections until you rotate, reload, or the proxy fails.
 - **Launch OpenCode through proxy** opens OpenCode in **Orca Chat UI (structured chat)** in the
   focused workspace — not a terminal — and brings it to focus. The worker resolves the focused
   workspace with `workspace.readContext` and runs Orca's CLI
@@ -136,18 +138,21 @@ The worker listens on `127.0.0.1:<bridgePort>` and accepts only loopback clients
 - plain HTTP proxying in absolute-form, forwarded to the origin as origin-form with
   `Proxy-Connection` and `Proxy-Authorization` stripped.
 
-For every **new client connection** the bridge asks the pool for the next ready proxy
-(round-robin over `proxies.txt`, skipping cooling proxies and proxies that already failed on this
-connection), advances the cursor, dials the upstream through HTTP, HTTPS, SOCKS4/4a or
-SOCKS5/5h (credentials included), and pipes bytes both ways. If the upstream cannot be reached
-it reports the proxy as `dead` (`bridge: …` note, short cooldown) and fails over to the next
-ready proxy, up to 3 attempts. If the pool is blocked (all cooling in `block` mode) it answers
-`503 Service Unavailable`; in `direct` mode it connects to the target directly. Bad requests get
-`400`/`431`; unreachable origins through a proxy get `502`.
+For a **new client connection** the bridge asks the pool which proxy to use. The first connection
+after startup or a rotate picks the next ready proxy (round-robin over `proxies.txt`, skipping
+cooling proxies) and the bridge **sticks to it**: every further connection from open chats or
+terminals reuses that same proxy without moving the cursor. One Chat UI tab therefore consumes
+one proxy (even though OpenCode opens several tunnels for the API, telemetry and package
+checks), and several tabs share the current sticky proxy. The bridge dials the upstream through
+HTTP, HTTPS, SOCKS4/4a or SOCKS5/5h (credentials included) and pipes bytes both ways.
 
-Because allocation happens per connection, a Chat UI that opens several connections rotates
-across several ready proxies, and the cursor stored in `state.json` is shared with terminals,
-the panel and the `ocp` CLI.
+If the upstream cannot be reached, the bridge reports that proxy as `dead` (`bridge: …` note,
+short cooldown), clears the sticky choice and fails over to the following ready proxy within the
+same connection (up to 3 attempts); the sticky pointer then stays on the proxy that worked. If
+the pool is blocked (all cooling in `block` mode) the bridge answers `503 Service Unavailable`;
+in `direct` mode it connects to the target directly. Bad requests get `400`/`431`; unreachable
+origins through a proxy get `502`. The cursor sits on the sticky proxy and is persisted to
+`state.json`, shared with terminals, the panel and the `ocp` CLI.
 
 ### Terminal launches
 
@@ -161,9 +166,9 @@ the panel and the `ocp` CLI.
    `NO_PROXY` / `no_proxy` (`localhost,127.0.0.1,::1`) pointing at the **bridge URL** into the
    terminal environment. It never sets `OPENCODE_CONFIG_DIR`, `OPENCODE_DB` or `ORCA_*`
    variables and leaves other agents untouched.
-4. The terminal's first connections go through the bridge, which picks the next ready proxy per
-   connection (see above). The launch itself only records which proxy was queued for it. Other
-   agent launches pass through untouched.
+4. The terminal's connections go through the bridge and reuse the current sticky proxy (see
+   above). The launch itself only records which proxy was queued for it. Other agent launches
+   pass through untouched.
 
 ### Chat UI (structured ACP) launches
 
@@ -174,16 +179,18 @@ binding is terminal-only) and do not fire `agent.launch.before`. Instead:
    opens in the focused workspace and receives focus.
 2. OpenCode's chat process picks up the bridge URL from **Settings → Agents → OpenCode →
    Environment** (or Orca's global HTTP proxy URL) — the one-time setup line shown in the panel.
-3. Its connections arrive at the bridge, which picks the next ready proxy per connection,
-   advances the cursor and reports failures exactly like terminal traffic.
+3. Its connections arrive at the bridge and stick to its current ready proxy; failures fail
+   over to the next ready proxy exactly like terminal traffic.
 
 ### Rotating proxies
 
-**Rotate proxy** (panel button, command palette, or `pool.rotate`) advances the cursor to the
-following ready proxy, persists it, and calls `bridge.closeTunnels()`, which destroys the client
-and upstream sockets of every active tunnel. OpenCode reconnects for its next request through the
-new next proxy. Existing in-flight streams are interrupted by design — that is what makes
-rotation affect an already-open Chat UI session.
+**Rotate proxy** (panel button, command palette, or `pool.rotate`) advances the pointer from the
+current sticky proxy to the following ready proxy, persists it as the new sticky proxy, and calls
+`bridge.closeTunnels()`, which destroys the client and upstream sockets of every active tunnel.
+The chat or terminal reconnects its next request through the new proxy; connections after that
+stick to the new proxy too. Existing in-flight streams are interrupted by design — that is what
+makes rotation affect an already-open Chat UI session. **Reload** clears the sticky choice and
+re-reads the cursor from `state.json`.
 
 ### Limitations
 
