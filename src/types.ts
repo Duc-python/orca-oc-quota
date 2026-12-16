@@ -89,6 +89,16 @@ export type HealthCheckView = {
   nextAt: number | null
 }
 
+export type EnvironmentStatus = 'applying' | 'applied' | 'disabled' | 'error'
+
+export type EnvironmentView = {
+  useEnvironment: boolean
+  status: EnvironmentStatus
+  agents: string[]
+  error: string | null
+  updatedAt: number | null
+}
+
 export type ProxyListIssue = {
   line: number
   reason: string
@@ -118,4 +128,5 @@ export type PoolSnapshot = {
   exitCheck: ExitCheckView
   autoRotate: AutoRotateView
   healthCheck: HealthCheckView
+  environment: EnvironmentView
 }

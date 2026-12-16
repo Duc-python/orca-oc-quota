@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "oc-quota-pool",
   "name": "oc-quota Pool",
-  "version": "0.3.0",
-  "description": "Run OpenCode through an oc-quota proxy pool via local loopback bridges. Chat UI and terminals share the pool; auto-rotate per turn or interval, bypass telemetry direct, manage proxies, inspect tunnels, check the exit IP and get failover notifications.",
+  "version": "0.4.0",
+  "description": "Run OpenCode through an oc-quota proxy pool via local loopback bridges. Chat UI and terminal tabs share the pool; auto-apply or toggle the Orca Environment line, auto-rotate per turn or interval, bypass telemetry direct, manage proxies, check the exit IP and get failover notifications.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -95,7 +95,7 @@
       {
         "key": "bridgePort",
         "title": "Local bridge port",
-        "description": "Loopback port of the local proxy bridge used by Orca Chat UI (structured ACP) and terminal launches. Point OpenCode's Environment at http://127.0.0.1:<port> using the line shown in the panel.",
+        "description": "Loopback port of the local proxy bridge used by Orca Chat UI (structured ACP) and terminal launches. While Use Environment line is on, Orca's OpenCode environment is updated automatically when this port changes.",
         "type": "integer",
         "default": 43128,
         "minimum": 1024,
@@ -108,6 +108,13 @@
         "type": "string",
         "default": "*.posthog.com,models.dev,registry.npmjs.org,*.sentry.io",
         "maxLength": 2000
+      },
+      {
+        "key": "useEnvironment",
+        "title": "Use Environment line (auto-setup)",
+        "description": "Automatically write the local bridge Environment line into Orca's OpenCode / OpenCode 2 settings and fresh terminal launches. Turn off to automatically restore the previous Orca Environment line and leave launches untouched.",
+        "type": "boolean",
+        "default": true
       },
       {
         "key": "autoRotate",
@@ -146,6 +153,9 @@
     ]
   },
   "capabilities": [
+    {
+      "kind": "storage:own"
+    },
     {
       "kind": "settings:own"
     },

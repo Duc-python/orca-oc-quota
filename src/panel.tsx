@@ -10,19 +10,21 @@ import {
   read,
   Row,
   set,
+  settings,
   Stack,
+  Switch,
   Text,
   Textarea,
   type PanelContext
 } from 'orca'
 import type {
   AutoRotateView,
+  EnvironmentView,
   ExitCheckView,
   JobView,
   PoolSnapshot,
   ProxyView,
-  ReportStatus,
-  TunnelView
+  ReportStatus
 } from './types'
 
 /** Last snapshot the worker reported; null until it answers. */
@@ -35,6 +37,8 @@ const notice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; text: 
 const copyState = atom<{ tone: 'success' | 'danger'; text: string } | null>(null)
 /** Proxy lines typed into the Add proxies box (kept local until sent to the worker). */
 const draftProxies = atom('')
+/** Which Environment toggle is being saved to plugin settings, or null. */
+const savingSetting = atom<string | null>(null)
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -80,12 +84,6 @@ function autoRotateLabel(view: AutoRotateView): string {
   return 'Off'
 }
 
-function tunnelDescription(tunnel: TunnelView): string {
-  const route = tunnel.bypass ? 'direct (bypass)' : tunnel.direct ? 'direct' : (tunnel.proxyKey ?? 'proxy')
-  const failover = tunnel.failedOver ? ` · failover ×${tunnel.attempts}` : ''
-  return `${clock(tunnel.at)} · ${route} → ${tunnel.target}${failover}${tunnel.active ? ' · open' : ''}`
-}
-
 function exitCheckText(check: ExitCheckView): string | null {
   if (check.status === 'checking') return 'Checking exit IP…'
   if (check.status === 'ok' && check.ip) {
@@ -95,6 +93,49 @@ function exitCheckText(check: ExitCheckView): string | null {
   }
   if (check.status === 'error') return `Exit check failed: ${check.error ?? 'unknown error'}`
   return null
+}
+
+function environmentStatusText(env: EnvironmentView, bridgeListening: boolean): string {
+  if (env.status === 'applied') {
+    const agents = env.agents.length > 0 ? env.agents.join(', ') : 'OpenCode'
+    return `Environment line auto-applied to Orca: ${agents} — Chat UI uses the bridge.`
+  }
+  if (env.status === 'applying') {
+    return env.useEnvironment && !bridgeListening
+      ? 'Waiting for the local bridge before applying the Environment line…'
+      : 'Applying Environment line to Orca…'
+  }
+  if (env.status === 'disabled') {
+    return 'Environment line is off — previous Orca values were restored and fresh launches are left untouched.'
+  }
+  return `Environment line update failed: ${env.error ?? 'unknown error'} — use Copy Environment line to set it manually.`
+}
+
+async function saveEnvironmentSetting(useEnvironment: boolean): Promise<void> {
+  if (read(savingSetting)) return
+  set(savingSetting, 'useEnvironment')
+  set(notice, null)
+  try {
+    await settings.set('useEnvironment', useEnvironment)
+    const current = read(snapshot)
+    if (current) {
+      const env = current.environment
+      set(snapshot, {
+        ...current,
+        environment: {
+          ...env,
+          useEnvironment,
+          status: useEnvironment ? 'applying' : 'disabled',
+          agents: [],
+          error: null
+        }
+      })
+    }
+  } catch (error) {
+    set(notice, { tone: 'danger', text: errorText(error) })
+  } finally {
+    set(savingSetting, null)
+  }
 }
 
 async function doAction(
@@ -313,6 +354,8 @@ export default function Panel() {
   ].join(' ')
   const exitLine = exitCheckText(snap.exitCheck)
   const disabledCount = snap.proxies.filter((proxy) => proxy.disabled).length
+  const saving = read(savingSetting)
+  const environmentLine = environmentStatusText(snap.environment, snap.bridge.listening)
 
   return (
     <Stack gap="md">
@@ -344,7 +387,7 @@ export default function Panel() {
             </Text>
           ) : null}
           <Text muted size="sm">
-            {`Orca Chat UI runs OpenCode over ACP and never triggers the terminal launch hook, so it only uses the pool after this one-time setting. Orca does not let plugins write it for you.`}
+            {`Turn this on to automatically write the Environment line below into Orca's OpenCode settings and fresh terminal launches. Turn it off to automatically restore the previous Orca Environment line and leave launches untouched. Copy is still available for manual setup.`}
           </Text>
           <Text muted size="xs">
             Settings → Agents → expand the OpenCode row → Environment (replace the field, press Enter):
@@ -365,6 +408,31 @@ export default function Panel() {
               </Text>
             ) : null}
           </Row>
+          <Row gap="md" align="center" wrap>
+            <Switch
+              label="Use Environment line"
+              checked={snap.environment.useEnvironment}
+              disabled={saving !== null}
+              onChange={(checked) => void saveEnvironmentSetting(checked)}
+            />
+            {saving ? (
+              <Text muted size="xs">
+                Saving setting…
+              </Text>
+            ) : null}
+          </Row>
+          <Text
+            size="xs"
+            tone={
+              snap.environment.status === 'error'
+                ? 'danger'
+                : snap.environment.status === 'applied'
+                  ? 'success'
+                  : undefined
+            }
+          >
+            {environmentLine}
+          </Text>
           <Text muted size="xs">
             {`Open Chat UI tabs share one sticky proxy until you rotate or it fails; each new terminal tab launched through the hook gets its own bridge and dedicated proxy. Active tunnels: ${snap.bridge.activeTunnels} · total: ${snap.bridge.totalTunnels}${
               snap.bridge.lastProxyKey
@@ -374,21 +442,6 @@ export default function Panel() {
           </Text>
         </Stack>
       </Card>
-
-      <Stack gap="xs">
-        <Heading level={3}>Recent tunnels</Heading>
-        {snap.bridge.recentTunnels.length === 0 ? (
-          <Text muted size="sm">
-            No bridge traffic yet.
-          </Text>
-        ) : (
-          snap.bridge.recentTunnels.map((tunnel, index) => (
-            <Text key={`${tunnel.at}-${index}`} size="xs">
-              {tunnelDescription(tunnel)}
-            </Text>
-          ))
-        )}
-      </Stack>
 
       <Card title="Next proxy">
         <Stack gap="xs">

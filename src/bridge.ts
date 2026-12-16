@@ -761,7 +761,7 @@ export class PoolBridge {
     const target = formatHostPort(request.targetHost, request.targetPort)
 
     // Telemetry, package registries and LAN hosts go direct without touching the
-    // pool cursor; recent tunnels carry the bypass marker for the panel.
+    // pool cursor; recent tunnels carry the bypass marker for internal accounting.
     if (this.shouldBypass?.(request.targetHost)) {
       let upstream: net.Socket
       try {

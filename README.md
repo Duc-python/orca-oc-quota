@@ -12,9 +12,10 @@ ephemeral loopback bridge pinned to a dedicated ready proxy. The plugin contribu
   with optional credentials);
 - an **agent.launch.before** hook that points fresh OpenCode terminal launches at their own tab
   bridge and dedicated proxy instead of a single fixed upstream proxy;
-- an **oc-quota Pool** sidebar panel with the bridge status and setup line, next-proxy and rotate
-  controls, exit IP check, recent tunnels, proxy management (add, disable/enable, remove), pool
-  controls, scan/probe progress and per-proxy verdicts;
+- an **oc-quota Pool** sidebar panel with the bridge status and setup line, a single **Use
+  Environment line** toggle (on = automatically apply the line in Orca, off = automatically restore
+  the previous line), next-proxy and rotate controls, exit IP check, proxy management (add,
+  disable/enable, remove), pool controls, scan/probe progress and per-proxy verdicts;
 - a status bar item showing `ocp <ready>/<total>`;
 - commands: **oc-quota: Probe proxies**, **oc-quota: Rotate proxy**, **oc-quota: Reload pool** and
   **oc-quota: Check exit IP**;
@@ -31,6 +32,11 @@ WARP integration is intentionally not included.
 - Orca `>= 1.4.248` (plugin API version 1). Launching Chat UI needs Orca's CLI (`orca`) reachable
   from the plugin worker, i.e. Orca's `resources/bin` directory on `PATH` (Orca puts it there for
   plugin workers) or `OCP_ORCA_CLI` pointing at `orca` / `orca.exe`.
+- For automatic Environment line setup, the local Orca runtime metadata file (for example
+  `%APPDATA%\orca\orca-runtime.json` on Windows or
+  `~/Library/Application Support/orca/orca-runtime.json` on macOS, or
+  `OCP_ORCA_RUNTIME_FILE=<path>`) must be readable by the plugin worker. Without it the
+  **Copy Environment line** button still works for manual setup.
 - An oc-quota configuration directory at `~/.config/ocp` (or a custom directory set in the
   plugin's **oc-quota config directory** setting) containing `config.json`, `proxies.txt` and
   `state.json` as used by oc-quota. The plugin reads these files directly and shares `state.json`
@@ -47,11 +53,11 @@ From a Git checkout or GitHub repository:
 orca plugin install Duc-python/orca-oc-quota
 ```
 
-The manifest asks for `trusted-worker` execution and five capabilities: `settings:own`,
-`agent:launch`, `agent:read` (to hear `agent.status.changed` for turn-end auto-rotate),
-`workspace:read` and `notifications:show` (failover desktop notifications). Orca prints the
-approval fingerprint on first install; re-run with `--approve <fingerprint>` (or approve in the
-Plugins page) to load it.
+The manifest asks for `trusted-worker` execution and six capabilities: `settings:own`,
+`storage:own` (Environment line backup), `agent:launch`, `agent:read` (to hear
+`agent.status.changed` for turn-end auto-rotate), `workspace:read` and `notifications:show`
+(failover desktop notifications). Orca prints the approval fingerprint on first install; re-run with
+`--approve <fingerprint>` (or approve in the Plugins page) to load it.
 
 For local development:
 
@@ -59,17 +65,33 @@ For local development:
 orca plugin dev watch .
 ```
 
-## Chat UI setup (one-time)
+## Chat UI setup (auto-setup toggle or manual)
 
-Orca runs structured **Chat UI** agents over ACP, outside the `agent.launch.before` hook, and
-the plugin API cannot write Orca's global settings or `agentDefaultEnv`. Choose one of:
+Orca runs structured **Chat UI** agents over ACP, outside the `agent.launch.before` hook. The
+**Chat UI bridge** card has one switch, **Use Environment line**:
+
+- **On (default):** the plugin automatically writes the Environment line
+  (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1`) into Orca's `agentDefaultEnv`
+  for `opencode` and `opencode2` through Orca's local runtime settings API, and routes fresh
+  OpenCode terminal launches through a tab bridge. It updates the line automatically when the
+  **Local bridge port** changes and re-applies after a plugin or Orca restart.
+- **Off:** the plugin automatically removes the Environment line it wrote (restoring any previous
+  values that were there before), leaves fresh OpenCode launches untouched, and does not touch
+  Orca settings again while off. Turning it off does not remove keys the person added or edited
+  outside the plugin; only the keys the plugin actually wrote are restored.
+
+Before writing, the plugin saves the previous values for those keys in its own plugin storage, so
+other agent environments (`goose`, `claude`, etc.) and other keys inside OpenCode's environment
+are preserved. If the local bridge fails to start, the plugin restores the previous line and shows
+the bridge error in the panel. If Orca's runtime settings API is unreachable, the panel shows the
+error and the copy-ready line can still be set manually:
 
 1. Open the **oc-quota Pool** panel and copy the line in the **Chat UI bridge** card. In Orca open
    **Settings → Agents**, expand the **OpenCode** row and paste the line into its **Environment**
    field (space-separated `NAME=VALUE` tokens), then press **Enter** (or leave the field) so Orca
    saves it. The line sets `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (`localhost,127.0.0.1,::1`)
    for the OpenCode chat process — the trio OpenCode's `acp` server was verified to honor.
-   Re-paste it if you change the **Local bridge port** setting.
+   Re-paste it if you change the **Local bridge port** setting while auto-setup is off.
 2. Or set Orca's global **HTTP proxy URL** (`httpProxyUrl`) to the bridge URL shown in the card
    (`http://127.0.0.1:43128` by default).
 
@@ -84,13 +106,10 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
 
 - **Chat UI bridge** shows whether the main loopback bridge is `Listening` (with its URL),
   `Starting` or `Error`, the copy-ready Environment line for OpenCode (with a **Copy Environment
-  line** button), and live counters across the main bridge and all terminal tab bridges: active
-  tunnels, total tunnels and the last proxied `proxy → target` pair. It never shows upstream proxy
-  URLs or credentials.
-- **Recent tunnels** lists the newest bridge tunnels (up to 20, merged from the main and per-tab
-  bridges, newest first): time, route (`<proxyKey>`, `direct` or `direct (bypass)`), destination
-  target, `failover ×N` when the connection retried other proxies before succeeding, and `open`
-  while the tunnel is active. Bypassed tunnels appear as `direct (bypass)`.
+  line** button), the single **Use Environment line** switch with its current status (for example
+  `Environment line auto-applied to Orca: opencode, opencode2` or the restore/off state), and live
+  counters across the main bridge and all terminal tab bridges: active tunnels, total tunnels and
+  the last proxied `proxy → target` pair. It never shows upstream proxy URLs or credentials.
 - **Next proxy** shows the sticky proxy the next main-bridge/Chat UI connection will use (and the
   proxy queued for a manual **Launch OpenCode through proxy**), never a URL or credentials. Its
   controls:
@@ -162,8 +181,9 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
 | `opencodePath` | string | `""` | OpenCode executable used by Probe. Empty uses oc-quota's `config.json` `opencode` value or auto-detects. |
 | `whenNoProxy` | `block` \| `direct` | `block` | What to do when no proxy is ready (all cooling or empty pool). `block` refuses launches (and bridge connections) without a ready proxy; `direct` lets OpenCode run and has the bridge connect directly without a proxy. |
 | `probeCount` | integer 1–1000 | `10` | How many ready proxies Probe checks by default. |
-| `bridgePort` | integer 1024–65535 | `43128` | Loopback port of the main Chat UI bridge. Changing it restarts the bridge; update OpenCode's Environment line afterwards. Terminal tab bridges always use ephemeral ports. |
+| `bridgePort` | integer 1024–65535 | `43128` | Loopback port of the main Chat UI bridge. Changing it restarts the bridge and automatically updates the Orca Environment line while **Use Environment line** is on. Terminal tab bridges always use ephemeral ports. |
 | `bypassHosts` | string | `*.posthog.com,models.dev,registry.npmjs.org,*.sentry.io` | Comma/whitespace-separated host patterns (wildcards `*` and `?` allowed) that the bridge dials directly instead of through the pool. Localhost, single-label names and LAN/private addresses are always direct. Empty disables the extra patterns but never localhost/LAN. |
+| `useEnvironment` | boolean | `true` | One switch for the Environment line: when on, automatically apply the bridge Environment line to Orca's `opencode`/`opencode2` settings and fresh terminal launches; when off, automatically restore the previous Orca values and leave launches untouched. |
 | `autoRotate` | `off` \| `turn` \| `interval` | `off` | Automatically rotate the main Chat UI bridge: off, after each OpenCode agent turn ends, or every `autoRotateMinutes`. Only rotates after proxied bridge traffic since the last rotation and when at least two proxies are ready. |
 | `autoRotateMinutes` | integer 1–1440 | `10` | Interval in minutes used when `autoRotate` is `interval`. |
 | `autoScanMinutes` | integer 0–1440 | `15` | Run the background TCP reachability scan on this interval in minutes. `0` turns the scheduled scan off. |
@@ -200,9 +220,9 @@ bridge answers `503 Service Unavailable`; in `direct` mode it connects to the ta
 requests get `400`/`431`; unreachable origins through a proxy get `502`. The cursor sits on the
 sticky proxy and is persisted to `state.json`, shared with terminals, the panel and the `ocp` CLI.
 
-Each bridge keeps the newest 20 tunnel records (`at`, `proxyKey`, `target`, `direct`, `bypass`,
-`attempts`, `failedOver`, `failedProxies`, `active`); the panel merges the main and per-tab
-bridges and shows the newest 20.
+Each bridge keeps the newest 20 tunnel records internally (`at`, `proxyKey`, `target`, `direct`,
+`bypass`, `attempts`, `failedOver`, `failedProxies`, `active`) for exit-check attribution and failover
+accounting; the panel shows only the live tunnel counters and last target, not a tunnel list.
 
 ### Bypass: direct connections
 
@@ -223,8 +243,8 @@ The bridge dials these targets **directly from the bridge process**, never throu
 The defaults bypass `*.posthog.com`, `models.dev`, `registry.npmjs.org` and `*.sentry.io` so
 telemetry and registry/model-catalogue checks do not spend proxy quota; model API hosts such as
 `opencode.ai` stay proxied. Bypassed connections still pass through the local bridge, are counted
-in Active/Total tunnels and appear in **Recent tunnels** as `direct (bypass)`, but they are not
-attributed as `lastProxyKey` and never select or advance the proxy pool cursor.
+in Active/Total tunnels, and are recorded internally as bypassed, but they are not attributed as
+`lastProxyKey` and never select or advance the proxy pool cursor.
 
 ### Terminal launches: one bridge and proxy per tab
 
@@ -262,8 +282,9 @@ binding is terminal-only) and do not fire `agent.launch.before`. Instead:
 
 1. **Launch** calls the Orca CLI `agent launch --surface chat`, as described above. The chat tab
    opens in the focused workspace and receives focus.
-2. OpenCode's chat process picks up the bridge URL from **Settings → Agents → OpenCode →
-   Environment** (or Orca's global HTTP proxy URL) — the one-time setup line shown in the panel.
+2. OpenCode's chat process picks up the bridge URL from its **Environment** line, which the plugin
+   auto-applies to Orca's `opencode`/`opencode2` settings while **Use Environment line** is on (or
+   apply the copy-ready line manually, or set Orca's global HTTP proxy URL).
 3. Its connections arrive at the main bridge and stick to its current ready proxy. Open Chat UI
    sessions share that sticky proxy until you rotate, auto-rotate, reload, or the proxy fails
    (then the bridge fails over to the next ready proxy exactly like terminal traffic).
@@ -315,11 +336,17 @@ interval and next run time.
   ephemeral bridge is gone after a worker restart, the resumed session cannot reach the pool again;
   launch a fresh terminal through the hook instead. A resumed session also keeps the old proxy mode
   if Orca's global HTTP proxy URL was used instead of the Environment line.
-- **Chat UI needs the one-time Environment line (or global proxy URL)**. The plugin cannot write
-  Orca's global settings or `agentDefaultEnv`, and Orca's own `agent.launch.before` hook does not
-  fire for ACP sessions. Without either setting, Chat UI traffic bypasses the bridge.
-- The panel's Environment line targets OpenCode only (`agentDefaultEnv['opencode']`). A chat
-  agent other than OpenCode keeps its own environment.
+- **Chat UI needs the Environment line (or global proxy URL)**. While **Use Environment line** is
+  on, the plugin writes it into Orca automatically through the local runtime settings API
+  (`agentDefaultEnv.opencode` and `agentDefaultEnv.opencode2`); turning the switch off restores the
+  values that were present before. The plugin never removes keys the person added or edited outside
+  the plugin. Auto-setup requires the local Orca runtime to be running and its metadata file to be
+  readable; if Orca changes or refuses that local settings API, the panel shows the error and the
+  copy-ready line remains available for manual setup. Orca's own `agent.launch.before` hook does
+  not fire for ACP sessions, so without the Environment line or proxy URL, Chat UI traffic bypasses
+  the bridge.
+- The panel's Environment line targets OpenCode and OpenCode 2 only (`agentDefaultEnv['opencode']`
+  and `agentDefaultEnv['opencode2']`). Other agents' environments are preserved untouched.
 - **Auto-rotate per turn** depends on Orca delivering `agent.status.changed` `done` events for the
   tracked pane/terminal; terminal turns are only recognized when the event carries the recorded
   `terminalId`. Auto-rotate also stays idle when there has been no proxied bridge traffic since the
@@ -383,24 +410,26 @@ runs; the worker reloads on change.
   or **Scan TCP**, wait for cooldowns, or set **When no proxy is ready** to `direct`.
 - **Bridge card shows `Error` / "bridge port 43128 is already in use"** — another process (or a
   second Orca window with this plugin) owns the port. Set a different **Local bridge port** in
-  Settings and paste the updated Environment line into OpenCode's Environment.
+  Settings; while **Use Environment line** is on, the plugin updates Orca's Environment line
+  automatically. If auto-setup is off, paste the updated line into OpenCode's Environment.
 - **Chat fails with "OpenCode stopped before it finished starting … Unexpected positional argument:
   \'acp\'"** — the **Command** override for OpenCode (or OpenCode 2) holds `opencode acp` /
   `opencode2 acp`. Orca appends the ACP argument itself, so the override must be cleared
   (**Reset** / empty) to use the stock command. The bridge settings belong in the **Environment**
   field further down the same expanded row, not in **Command** or **Arguments**.
 - **Chat UI still bypasses the pool** — open **Settings → Agents**, expand **OpenCode** and make
-  sure its **Environment** field contains the bridge line (press Enter to save), or set Orca's
-  global HTTP proxy URL to the bridge URL. Then start a new chat session so the ACP process is
-  spawned with the new environment. In the panel, **Active tunnels** / **total** must rise when
+  sure its **Environment** field contains the bridge line (or leave **Use Environment line** on and
+  check the panel reports `Environment line auto-applied to Orca: opencode, opencode2`), or set
+  Orca's global HTTP proxy URL to the bridge URL. Then start a new chat session so the ACP process
+  is spawned with the new environment. In the panel, **Active tunnels** / **total** must rise when
   the chat makes a request; `total: 0` means its traffic never reached the bridge. Use **Check exit
   IP** to confirm the public IP and the proxy key serving the main bridge.
-- **A telemetry/registry host shows as `direct (bypass)` and uses no proxy** — expected for
-  localhost/LAN and hosts matching `bypassHosts` (`*.posthog.com`, `models.dev`,
-  `registry.npmjs.org`, `*.sentry.io` by default). Remove the pattern from **Direct bypass hosts**
-  in Settings to send it through the pool, or add a pattern (e.g. `posthog.com` to include the
-  apex, since `*.posthog.com` matches only subdomains). An empty `bypassHosts` still keeps
-  localhost/LAN direct so the bridge remains reachable on loopback.
+- **A telemetry/registry host bypasses the pool and uses no proxy** — expected for localhost/LAN
+  and hosts matching `bypassHosts` (`*.posthog.com`, `models.dev`, `registry.npmjs.org`,
+  `*.sentry.io` by default). Remove the pattern from **Direct bypass hosts** in Settings to send it
+  through the pool, or add a pattern (e.g. `posthog.com` to include the apex, since
+  `*.posthog.com` matches only subdomains). An empty `bypassHosts` still keeps localhost/LAN direct
+  so the bridge remains reachable on loopback.
 - **Auto-rotate never fires** — it is `off` by default; set **Auto-rotate proxy** in Settings. It
   also requires proxied bridge traffic since the last rotation and at least two ready proxies.
   Check the line next to **Auto-rotate** in the panel for the last skip reason (`no proxied traffic
@@ -419,9 +448,9 @@ runs; the worker reloads on change.
   format to `host:port`, `user:pass@host:port` or `scheme://user:pass@host:port`. Skipped lines
   already exist in `proxies.txt` or `proxies.txt.off` (same proxy key).
 - **Exit check failed** — the main bridge may not be listening, `api.ipify.org:80` may be
-  unreachable through the current route, or the check timed out after 12 s. Look at **Recent
-  tunnels** for the `api.ipify.org:80` entry and the worker logs. An `Exit IP … (direct)` result
-  means the main bridge connected directly (for example `direct` mode with no ready proxy).
+  unreachable through the current route, or the check timed out after 12 s. Check the worker logs
+  for the request and tunnel counters in the panel. An `Exit IP … (direct)` result means the main
+  bridge connected directly (for example `direct` mode with no ready proxy).
 - **No desktop notification on failover** — make sure **Notify on proxy failover** is enabled and
   Orca's notifications are not muted; the plugin also throttles repeats for the same proxy to one
   per 5 seconds. Failover still happens and the proxy is marked `dead` with a `bridge: …` note;
@@ -459,8 +488,14 @@ Source layout:
 
 - `src/worker.ts` — worker activation, `agent.launch.before` hook (per-tab bridge + dedicated
   proxy), `agent.status.changed` turn-end trigger, panel RPC handlers (`pool.launch` opens Orca
-  Chat UI, proxy add/remove/disable/enable, `pool.checkExit`), commands, failover notifications,
-  status bar.
+  Chat UI, proxy add/remove/disable/enable, `pool.checkExit`), commands, Environment auto-setup
+  sync, failover notifications, status bar.
+- `src/orca-runtime.ts` — newline-delimited JSON client for Orca's local runtime settings API
+  (`settings.get` / `settings.update`) using the local pipe/socket advertised in
+  `orca-runtime.json`; never logs the auth token.
+- `src/orca-environment.ts` — Environment line manager: applies the bridge line to
+  `agentDefaultEnv.opencode`/`opencode2`, backs up previous values in plugin storage, restores only
+  plugin-written keys, preserves unrelated keys and reports status/errors.
 - `src/bridge.ts` — `PoolBridge`: loopback HTTP proxy, bypass branch, CONNECT/plain
   HTTP/HTTP(S)/SOCKS upstream dialing, failover, recent tunnel records, tunnel lifecycle.
 - `src/pool-service.ts` — pool snapshot, synchronous sticky pick, per-tab bridges, cursor

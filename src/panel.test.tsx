@@ -110,6 +110,13 @@ function fixtureSnapshot(overrides: Partial<PoolSnapshot> = {}): PoolSnapshot {
       lastReason: 'turn end → 127.0.0.1:18082'
     },
     healthCheck: { minutes: 15, nextAt: 1_700_000_900_000 },
+    environment: {
+      useEnvironment: true,
+      status: 'applied',
+      agents: ['opencode', 'opencode2'],
+      error: null,
+      updatedAt: 1_700_000_000_000
+    },
     ...overrides
   }
 }
@@ -148,8 +155,9 @@ test('panel shows the pool, Chat UI bridge, recent launch and English proxy cont
   assert.ok(view.find({ text: /HTTPS_PROXY=http:\/\/127\.0\.0\.1:43128 HTTP_PROXY=/ }))
   assert.ok(view.find({ text: /Active tunnels: 1 · total: 4 · last: 127\.0\.0\.1:18081 → opencode\.ai:443/ }))
   assert.ok(view.find({ text: /opencode\.ai:443/ }))
-  assert.ok(view.find({ text: /failover ×2/ }))
-  assert.ok(view.find({ text: /direct \(bypass\) → us\.i\.posthog\.com:443/ }))
+  assert.equal(view.find({ text: /Recent tunnels/ }), null)
+  assert.equal(view.find({ text: /failover ×2/ }), null)
+  assert.equal(view.find({ text: /direct \(bypass\) → us\.i\.posthog\.com:443/ }), null)
   assert.ok(view.find({ text: /Auto-rotate: After each turn · last: turn end → 127\.0\.0\.1:18082/ }))
   assert.ok(view.find({ text: /Direct bypass \(no proxy\): localhost\/LAN \+ \*\.posthog\.com, models\.dev, registry\.npmjs\.org/ }))
   assert.ok(view.find({ text: /Background TCP scan: every 15 min/ }))
@@ -173,6 +181,24 @@ test('panel shows the pool, Chat UI bridge, recent launch and English proxy cont
   assert.equal(tree.includes('user:pass'), false)
   const urls = [...new Set(tree.match(/http:\/\/[^"\\\s]+/g) ?? [])]
   assert.deepEqual(urls, ['http://127.0.0.1:43128'])
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('panel shows the Environment line auto-setup toggle and turns it off', async () => {
+  const snap = fixtureSnapshot()
+  const host = mockHost({ settings: { useEnvironment: true }, requests: { 'pool.status': snap } })
+  const view = await mount(panel, { host })
+  await view.settled()
+  assert.ok(view.find({ text: /Environment line auto-applied to Orca: opencode, opencode2/ }))
+  assert.ok(view.find({ role: 'switch', label: 'Use Environment line' }))
+  assert.equal(view.find({ label: 'Auto-setup Environment line' }), null)
+  assert.ok(view.find({ role: 'switch', label: 'Use Environment line' }))
+
+  await view.toggle({ role: 'switch', label: 'Use Environment line' })
+  assert.equal(host.data().settings.useEnvironment, false)
+  assert.ok(view.find({ text: /Environment line is off — previous Orca values were restored/ }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()

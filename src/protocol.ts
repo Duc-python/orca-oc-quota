@@ -7,6 +7,8 @@ export type {
   AutoRotateMode,
   AutoRotateView,
   BridgeView,
+  EnvironmentStatus,
+  EnvironmentView,
   ExitCheckView,
   HealthCheckView,
   JobView,

@@ -39,6 +39,7 @@ import type {
   AutoRotateMode,
   AutoRotateView,
   BridgeView,
+  EnvironmentView,
   ExitCheckView,
   HealthCheckView,
   JobView,
@@ -63,6 +64,7 @@ export type PoolServiceOptions = {
   autoRotateMinutes?: number
   autoScanMinutes?: number
   notifyOnFailover?: boolean
+  useEnvironment?: boolean
   exitCheckTarget?: ExitCheckTarget
   onLog?: (message: string) => void
   onNotify?: (title: string, body: string) => void
@@ -229,6 +231,7 @@ export class PoolService {
     at: null,
     error: null
   }
+  private environmentView: EnvironmentView
   private exitCheckInFlight: Promise<PoolSnapshot> | null = null
   private lastNotifyAt = new Map<string, number>()
   // File watching for proxies.txt / config.json / proxies.txt.off.
@@ -252,6 +255,14 @@ export class PoolService {
     this.autoRotateMinutes = normalizeAutoRotateMinutes(options.autoRotateMinutes)
     this.autoScanMinutes = normalizeAutoScanMinutes(options.autoScanMinutes)
     this.notifyOnFailover = options.notifyOnFailover !== false
+    const useEnvironment = options.useEnvironment !== false
+    this.environmentView = {
+      useEnvironment,
+      status: useEnvironment ? 'applying' : 'disabled',
+      agents: [],
+      error: null,
+      updatedAt: null
+    }
     this.exitCheckTarget = normalizeExitTarget(options.exitCheckTarget)
     this.onLog = options.onLog
     this.onNotify = options.onNotify
@@ -408,6 +419,7 @@ export class PoolService {
     autoRotateMinutes?: number
     autoScanMinutes?: number
     notifyOnFailover?: boolean
+    useEnvironment?: boolean
   }): PoolSnapshot {
     const nextDir = String(options.configDir ?? '').trim()
     const dirChanged = nextDir !== this.configDirInput
@@ -417,6 +429,18 @@ export class PoolService {
       this.whenNoProxy = options.whenNoProxy === 'direct' ? 'direct' : 'block'
     }
     if (options.probeCount !== undefined) this.probeCount = this.normalizeCount(options.probeCount)
+    if (options.useEnvironment !== undefined) {
+      const useEnvironment = options.useEnvironment !== false
+      if (useEnvironment !== this.environmentView.useEnvironment) {
+        this.environmentView = {
+          useEnvironment,
+          status: useEnvironment ? 'applying' : 'disabled',
+          agents: [],
+          error: null,
+          updatedAt: null
+        }
+      }
+    }
     if (options.bypassHosts !== undefined) {
       this.bypassHosts = String(options.bypassHosts ?? '')
       this.bypassPatterns = parseBypassPatterns(this.bypassHosts)
@@ -652,8 +676,14 @@ export class PoolService {
       bypassHosts: [...this.bypassPatterns],
       exitCheck: { ...this.exitCheckState },
       autoRotate: this.autoRotateView(),
-      healthCheck: this.healthCheckView()
+      healthCheck: this.healthCheckView(),
+      environment: { ...this.environmentView, agents: [...this.environmentView.agents] }
     }
+  }
+
+  /** Replaces the Environment line setup state produced by the worker's sync. */
+  setEnvironment(view: EnvironmentView): void {
+    this.environmentView = { ...view, agents: [...view.agents] }
   }
 
   emitChange(): void {

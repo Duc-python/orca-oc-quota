@@ -1,9 +1,11 @@
-import type { OrcaWorkerApi } from 'orca/worker'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { PoolService } from './pool-service'
 import { launchAgentChat } from './chat-launch'
 import { NO_PROXY } from './ocp/probe-utils'
 import { DEFAULT_BYPASS_HOSTS } from './bypass'
-import type { AutoRotateMode, PoolSnapshot, WhenNoProxy } from './types'
+import { OrcaEnvironmentManager, type RestoreAnswer } from './orca-environment'
+import { createOrcaRuntimeSettingsClient } from './orca-runtime'
+import type { AutoRotateMode, EnvironmentView, PoolSnapshot, WhenNoProxy } from './types'
 
 type PluginSettings = {
   configDir: string
@@ -16,9 +18,11 @@ type PluginSettings = {
   autoRotateMinutes: number
   autoScanMinutes: number
   notifyOnFailover: boolean
+  useEnvironment: boolean
 }
 
 let activeService: PoolService | null = null
+let activeEnvManager: OrcaEnvironmentManager | null = null
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -49,7 +53,8 @@ async function readSettings(orca: OrcaWorkerApi): Promise<PluginSettings> {
     autoRotate,
     autoRotateMinutes: clampInteger(raw.autoRotateMinutes, 10, 1, 1440),
     autoScanMinutes: clampInteger(raw.autoScanMinutes, 15, 0, 1440),
-    notifyOnFailover: typeof raw.notifyOnFailover === 'boolean' ? raw.notifyOnFailover : true
+    notifyOnFailover: typeof raw.notifyOnFailover === 'boolean' ? raw.notifyOnFailover : true,
+    useEnvironment: typeof raw.useEnvironment === 'boolean' ? raw.useEnvironment : true
   }
 }
 
@@ -65,6 +70,18 @@ function exitCheckText(snap: PoolSnapshot): string {
 }
 
 export async function deactivate(): Promise<void> {
+  const envManager = activeEnvManager
+  activeEnvManager = null
+  if (envManager) {
+    try {
+      const answer: RestoreAnswer = await envManager.restore('plugin stopped')
+      if (!answer.ok) {
+        // The manager already logged why; Orca is shutting the worker down.
+      }
+    } catch {
+      // Best effort; the stored backup lets the next worker run restore it.
+    }
+  }
   const service = activeService
   activeService = null
   await service?.dispose()
@@ -84,6 +101,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     autoRotateMinutes: settings.autoRotateMinutes,
     autoScanMinutes: settings.autoScanMinutes,
     notifyOnFailover: settings.notifyOnFailover,
+    useEnvironment: settings.useEnvironment,
     onLog: (message) => orca.log(message),
     onNotify: (title, body) => {
       if (!settings.notifyOnFailover) return
@@ -94,6 +112,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
   activeService = service
+
+  const envManager = new OrcaEnvironmentManager({
+    client: createOrcaRuntimeSettingsClient(),
+    storage: {
+      get: (key) => orca.storage.get(key),
+      set: (key, value) => orca.storage.set(key, value as JsonValue),
+      delete: (key) => orca.storage.delete(key)
+    },
+    onLog: (message) => orca.log(message)
+  })
+  activeEnvManager = envManager
 
   const updateStatusBar = async (snap: PoolSnapshot): Promise<void> => {
     if (!orca.host.has('statusBar.update')) return
@@ -143,9 +172,47 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await updateStatusBar(snap)
   }
 
+  // ---- Environment line auto-setup (Orca agentDefaultEnv) ----
+  let envScheduledKey = ''
+  let envSyncSeq = 0
+  let envSyncChain: Promise<void> = Promise.resolve()
+  const syncEnvironment = (force = false): Promise<void> => {
+    if (!activeEnvManager || activeEnvManager !== envManager) return Promise.resolve()
+    const current = service.snapshot()
+    const input = {
+      useEnvironment: current.environment.useEnvironment,
+      bridgeUrl: current.bridge.url,
+      bridgeReady: current.bridge.listening && !current.bridge.error,
+      bridgeError: current.bridge.error
+    }
+    const key = JSON.stringify([
+      input.useEnvironment,
+      input.bridgeReady,
+      input.bridgeError,
+      input.bridgeUrl
+    ])
+    if (!force && key === envScheduledKey) return envSyncChain
+    envScheduledKey = key
+    const seq = ++envSyncSeq
+    const run = async (): Promise<void> => {
+      if (seq !== envSyncSeq) return
+      const view: EnvironmentView = await envManager.sync(input)
+      if (activeEnvManager !== envManager || activeService !== service || seq !== envSyncSeq) return
+      service.setEnvironment(view)
+      const next = service.snapshot()
+      postSnapshot(next)
+      await updateStatusBar(next)
+    }
+    envSyncChain = envSyncChain.then(run, run).catch((error: unknown) => {
+      orca.log(`oc-quota: environment sync failed: ${errorMessage(error)}`)
+    })
+    return envSyncChain
+  }
+
   service.onChange = (snap) => {
     postSnapshot(snap)
     void updateStatusBar(snap)
+    void syncEnvironment()
   }
 
   // ---- Auto-rotate trigger: agent turn finished (Chat UI and terminals) ----
@@ -156,6 +223,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // ---- Hook: point fresh OpenCode terminal launches at a per-tab bridge ----
   orca.hooks.on('agent.launch.before', async (event, next) => {
     if (event.agent !== 'opencode' && event.agent !== 'opencode2') return
+    if (!settings.useEnvironment) {
+      orca.log(`oc-quota: Use Environment line is off; launching ${event.agent} untouched`)
+      return next(event)
+    }
 
     const availability = service.poolAvailability()
     if (availability.ready === 0) {
@@ -230,7 +301,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       key !== 'autoRotate' &&
       key !== 'autoRotateMinutes' &&
       key !== 'autoScanMinutes' &&
-      key !== 'notifyOnFailover'
+      key !== 'notifyOnFailover' &&
+      key !== 'useEnvironment'
     ) {
       return
     }
@@ -247,9 +319,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           autoRotate: settings.autoRotate,
           autoRotateMinutes: settings.autoRotateMinutes,
           autoScanMinutes: settings.autoScanMinutes,
-          notifyOnFailover: settings.notifyOnFailover
+          notifyOnFailover: settings.notifyOnFailover,
+          useEnvironment: settings.useEnvironment
         })
         await publish(snap)
+        void syncEnvironment(true)
       } catch (error) {
         orca.log(`oc-quota: could not apply settings: ${errorMessage(error)}`)
       }
@@ -262,6 +336,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('pool.reload', async () => {
     const snap = await service.reload()
     await publish(snap)
+    void syncEnvironment(true)
     return snap
   })
 
@@ -407,4 +482,5 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   await updateStatusBar(service.snapshot())
+  void syncEnvironment(true)
 }

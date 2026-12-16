@@ -8,6 +8,12 @@ import { PoolService } from './pool-service'
 import type { PoolSnapshot } from './types'
 import { openBridgeTunnel, startFakeHttpProxy, startRelayingHttpProxy, unusedPort } from './test-utils'
 
+// Keep worker tests from ever reaching a real local Orca runtime/settings file.
+process.env.OCP_ORCA_RUNTIME_FILE = path.join(
+  os.tmpdir(),
+  `ocp-worker-test-missing-runtime-${process.pid}.json`
+)
+
 type Fixture = {
   dir: string
   proxiesFile: string
@@ -907,5 +913,135 @@ test('each terminal tab bridge routes through its own dedicated proxy', async ()
     fixture.cleanup()
     await upstreamA.close()
     await upstreamB.close()
+  }
+})
+
+test('worker auto-applies and restores the Orca Environment line through the local runtime', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocp-worker-env-'))
+  const endpoint =
+    process.platform === 'win32'
+      ? `\\\\.\\pipe\\ocp-worker-env-${process.pid}-${Date.now()}`
+      : path.join(dir, 'runtime.sock')
+  const authToken = 'worker-test-token'
+  let settings: Record<string, unknown> = {
+    defaultTuiAgent: 'opencode',
+    agentDefaultEnv: {
+      opencode: { KEEP_ME: '1' },
+      goose: { GOOSE_MODE: 'auto' }
+    }
+  }
+  const sockets = new Set<net.Socket>()
+  const server = net.createServer((socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.setEncoding('utf8')
+    let buffer = ''
+    socket.on('data', (chunk: string) => {
+      buffer += chunk
+      let newline = buffer.indexOf('\n')
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        newline = buffer.indexOf('\n')
+        if (!line) continue
+        const frame = JSON.parse(line) as {
+          id: string
+          authToken: string
+          method: string
+          params?: Record<string, unknown>
+        }
+        if (frame.authToken !== authToken) {
+          socket.write(`${JSON.stringify({ id: frame.id, ok: false, error: { message: 'unauthorized' } })}\n`)
+          continue
+        }
+        if (frame.method === 'settings.get') {
+          socket.write(`${JSON.stringify({ id: frame.id, ok: true, result: { settings } })}\n`)
+        } else if (frame.method === 'settings.update') {
+          settings = { ...settings, ...(frame.params ?? {}) }
+          socket.write(`${JSON.stringify({ id: frame.id, ok: true, result: { settings } })}\n`)
+        } else {
+          socket.write(`${JSON.stringify({ id: frame.id, ok: false, error: { message: 'unknown method' } })}\n`)
+        }
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(endpoint, () => {
+      server.removeListener('error', reject)
+      resolve()
+    })
+  })
+  const metadataFile = path.join(dir, 'orca-runtime.json')
+  fs.writeFileSync(
+    metadataFile,
+    JSON.stringify({
+      pid: 4321,
+      authToken,
+      transports: [{ kind: process.platform === 'win32' ? 'named-pipe' : 'unix', endpoint }]
+    })
+  )
+  const previousRuntimeFile = process.env.OCP_ORCA_RUNTIME_FILE
+  process.env.OCP_ORCA_RUNTIME_FILE = metadataFile
+  const fixture = makeFixture(['127.0.0.1:18081'])
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  try {
+    const mounted = await mountFor(fixture, {
+      settings: { bridgePort: 0, useEnvironment: true }
+    })
+    const appliedHost = mounted.host
+    worker = mounted.worker
+    const applied = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      if (current.environment.status === 'error') {
+        throw new Error(`env error: ${current.environment.error}; logs: ${worker!.logs.join(' | ')}`)
+      }
+      assert.equal(current.environment.status, 'applied')
+      return current
+    })
+    assert.equal(applied.environment.useEnvironment, true)
+    assert.deepEqual(applied.environment.agents, ['opencode', 'opencode2'])
+    const envMap = settings.agentDefaultEnv as Record<string, Record<string, unknown>>
+    assert.equal(envMap.opencode.HTTPS_PROXY, applied.bridge.url)
+    assert.equal(envMap.opencode.HTTP_PROXY, applied.bridge.url)
+    assert.equal(envMap.opencode.NO_PROXY, 'localhost,127.0.0.1,::1')
+    assert.equal(envMap.opencode.KEEP_ME, '1')
+    assert.equal(envMap.opencode2.HTTPS_PROXY, applied.bridge.url)
+    assert.deepEqual(envMap.goose, { GOOSE_MODE: 'auto' })
+    assert.equal(settings.defaultTuiAgent, 'opencode')
+    assert.ok(appliedHost.data().storage.environmentBackup)
+
+    await worker.deactivate()
+    worker = null
+    assert.deepEqual(settings.agentDefaultEnv, {
+      opencode: { KEEP_ME: '1' },
+      goose: { GOOSE_MODE: 'auto' }
+    })
+
+    // With the toggle off on startup, the worker leaves Orca settings untouched.
+    const offMounted = await mountFor(fixture, {
+      settings: { bridgePort: 0, useEnvironment: false }
+    })
+    worker = offMounted.worker
+    const off = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.environment.status, 'disabled')
+      return current
+    })
+    assert.equal(off.environment.useEnvironment, false)
+    assert.deepEqual(off.environment.agents, [])
+    assert.deepEqual(settings.agentDefaultEnv, {
+      opencode: { KEEP_ME: '1' },
+      goose: { GOOSE_MODE: 'auto' }
+    })
+    assert.equal(offMounted.host.data().storage.environmentBackup, undefined)
+  } finally {
+    await worker?.deactivate()
+    if (previousRuntimeFile === undefined) delete process.env.OCP_ORCA_RUNTIME_FILE
+    else process.env.OCP_ORCA_RUNTIME_FILE = previousRuntimeFile
+    fixture.cleanup()
+    fs.rmSync(dir, { recursive: true, force: true })
+    for (const socket of sockets) socket.destroy()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
