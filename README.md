@@ -1,20 +1,26 @@
 # oc-quota Pool for Orca
 
 An Orca plugin that runs **OpenCode in Orca Chat UI (structured ACP)** and **fresh OpenCode
-terminal launches** through the proxy pool of [oc-quota](https://github.com/Duc-python/oc-quota).
-Both surfaces share one local loopback bridge, so the Chat UI actually uses the pool and
-**Rotate proxy** switches subsequent traffic to the next ready proxy. The plugin contributes:
+terminal tabs** through the proxy pool of [oc-quota](https://github.com/Duc-python/oc-quota).
+Chat UI sessions share one local loopback bridge on `127.0.0.1:43128` and stick to one proxy until
+**Rotate proxy**, auto-rotate or failover; each terminal tab launched through the hook gets its own
+ephemeral loopback bridge pinned to a dedicated ready proxy. The plugin contributes:
 
-- a `trusted-worker` that reads the oc-quota pool and runs a local HTTP proxy **bridge** on
-  `127.0.0.1` (default port `43128`) which forwards every new connection through the next ready
-  upstream proxy (HTTP, HTTPS, SOCKS4/4a or SOCKS5/5h, with optional credentials);
-- an **agent.launch.before** hook that points fresh OpenCode terminal launches at the bridge
-  instead of a single fixed upstream proxy;
-- an **oc-quota Pool** sidebar panel with the Chat UI bridge status and setup line, the next
-  proxy, pool controls and per-proxy verdicts;
+- a `trusted-worker` that reads the oc-quota pool, runs the **Chat UI bridge** (default
+  `127.0.0.1:43128`) and starts ephemeral **per-tab bridges** for terminal launches. Bridges
+  forward connections through the next ready upstream proxy (HTTP, HTTPS, SOCKS4/4a or SOCKS5/5h,
+  with optional credentials);
+- an **agent.launch.before** hook that points fresh OpenCode terminal launches at their own tab
+  bridge and dedicated proxy instead of a single fixed upstream proxy;
+- an **oc-quota Pool** sidebar panel with the bridge status and setup line, next-proxy and rotate
+  controls, exit IP check, recent tunnels, proxy management (add, disable/enable, remove), pool
+  controls, scan/probe progress and per-proxy verdicts;
 - a status bar item showing `ocp <ready>/<total>`;
-- commands: **oc-quota: Probe proxies**, **oc-quota: Rotate proxy** and
-  **oc-quota: Reload pool**.
+- commands: **oc-quota: Probe proxies**, **oc-quota: Rotate proxy**, **oc-quota: Reload pool** and
+  **oc-quota: Check exit IP**;
+- optional **auto-rotate** (after each agent turn or every N minutes), direct **bypass** for
+  localhost/LAN and telemetry/registry hosts, a **background TCP scan**, and desktop
+  **notifications** when the bridge marks a failing proxy dead and fails over.
 
 The oc-quota core (proxy parsing, cooldowns, TCP checks, output classification and the OpenCode
 probe request) is vendored under `src/ocp/` — no globally installed `ocp` CLI is required.
@@ -41,9 +47,11 @@ From a Git checkout or GitHub repository:
 orca plugin install Duc-python/orca-oc-quota
 ```
 
-The manifest asks for `trusted-worker` execution and three capabilities: `settings:own`,
-`agent:launch` and `workspace:read`. Orca prints the approval fingerprint on first install; re-run
-with `--approve <fingerprint>` (or approve in the Plugins page) to load it.
+The manifest asks for `trusted-worker` execution and five capabilities: `settings:own`,
+`agent:launch`, `agent:read` (to hear `agent.status.changed` for turn-end auto-rotate),
+`workspace:read` and `notifications:show` (failover desktop notifications). Orca prints the
+approval fingerprint on first install; re-run with `--approve <fingerprint>` (or approve in the
+Plugins page) to load it.
 
 For local development:
 
@@ -74,47 +82,77 @@ HTTPS and `wss://` connections are relayed as opaque `CONNECT` tunnels.
 
 Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in English.
 
-- **Chat UI bridge** shows whether the loopback bridge is `Listening` (with its URL), `Starting`
-  or `Error`, the copy-ready Environment line for OpenCode (with a **Copy Environment line**
-  button), and live counters: active tunnels,
-  total tunnels and the last proxy → target pair. It never shows upstream proxy URLs or
-  credentials.
-- **Next proxy** shows the proxy key the next bridge connection will use — the sticky proxy
-  currently serving open chats/terminals, or the next ready proxy before the first connection
-  (never a URL or credentials).
-- **Rotate proxy** advances the pointer from the sticky proxy to the next ready (not cooling)
-  proxy, persists the cursor to `state.json` under the state lock, and **closes active bridge
-  tunnels** so the next Chat UI or terminal request reconnects through the new proxy. It updates
-  the Next proxy card and the status bar. A single chat tab normally uses only this one sticky
-  proxy for all of its connections until you rotate, reload, or the proxy fails.
-- **Launch OpenCode through proxy** opens OpenCode in **Orca Chat UI (structured chat)** in the
-  focused workspace — not a terminal — and brings it to focus. The worker resolves the focused
-  workspace with `workspace.readContext` and runs Orca's CLI
-  `orca agent launch --agent opencode --worktree id:<workspaceId> --surface chat --focus --json`.
-  If Orca reports that it fell back to a terminal (`outcome.kind !== "structured"`), the plugin
-  surfaces an error instead of claiming a chat was opened. With `whenNoProxy` set to `block` the
-  button first checks that a proxy is ready and the bridge is listening; `direct` lets the chat
-  start anyway and the bridge connects directly when nothing is ready.
+- **Chat UI bridge** shows whether the main loopback bridge is `Listening` (with its URL),
+  `Starting` or `Error`, the copy-ready Environment line for OpenCode (with a **Copy Environment
+  line** button), and live counters across the main bridge and all terminal tab bridges: active
+  tunnels, total tunnels and the last proxied `proxy → target` pair. It never shows upstream proxy
+  URLs or credentials.
+- **Recent tunnels** lists the newest bridge tunnels (up to 20, merged from the main and per-tab
+  bridges, newest first): time, route (`<proxyKey>`, `direct` or `direct (bypass)`), destination
+  target, `failover ×N` when the connection retried other proxies before succeeding, and `open`
+  while the tunnel is active. Bypassed tunnels appear as `direct (bypass)`.
+- **Next proxy** shows the sticky proxy the next main-bridge/Chat UI connection will use (and the
+  proxy queued for a manual **Launch OpenCode through proxy**), never a URL or credentials. Its
+  controls:
+  - **Rotate proxy** advances the pointer from the sticky proxy to the next ready (not cooling)
+    proxy, persists the cursor to `state.json` under the state lock, and **closes active main
+    bridge tunnels** so the next Chat UI request reconnects through the new proxy. Per-tab
+    terminal bridges keep their dedicated proxies. A single chat session normally uses only the
+    sticky proxy for all its connections until rotate, reload, auto-rotate or failure.
+  - **Launch OpenCode through proxy** opens OpenCode in **Orca Chat UI (structured chat)** in the
+    focused workspace — not a terminal — and brings it to focus. The worker resolves the focused
+    workspace with `workspace.readContext` and runs Orca's CLI
+    `orca agent launch --agent opencode --worktree id:<workspaceId> --surface chat --focus --json`.
+    If Orca reports that it fell back to a terminal (`outcome.kind !== "structured"`), the plugin
+    surfaces an error instead of claiming a chat was opened. With `whenNoProxy` set to `block` the
+    button first checks that a proxy is ready and the bridge is listening; `direct` lets the chat
+    start anyway and the bridge connects directly when nothing is ready.
+  - **Check exit IP** asks the worker to open a plain HTTP request through the live main bridge to
+    `http://api.ipify.org/` (port 80), so the result reflects the route Chat UI traffic uses. The
+    panel then shows `Exit IP <ip> via <proxyKey> · <ms> ms` (or `(direct)` when the bridge went
+    direct) or an error. The same action is the command **oc-quota: Check exit IP**.
+  - Info lines beneath the buttons show **Auto-rotate** (mode, last reason such as
+    `turn end → 203.0.113.10:8080` or why it skipped, and the next interval time), **Direct bypass
+    (no proxy)** (always localhost/LAN plus the configured `bypassHosts` patterns) and
+    **Background TCP scan** (interval and next run, or `off`).
+- Pool badges summarize `ready`, `limited`, `dead/cooling`, `total` and, when present, `disabled`
+  proxies.
 - **Probe** checks the first `probeCount` ready proxies; **Probe all** checks every ready proxy.
   Each probe runs `opencode run --standalone` through that proxy with an isolated temporary
   `OPENCODE_CONFIG_DIR` / `OPENCODE_DB` and classifies the result (ok, limited / rate limit, auth,
   proxy down, timeout, exit code). Results are written to `state.json` with cooldowns.
-- **Scan TCP** tests TCP reachability of every proxy. Unreachable proxies are marked dead (`tcp`);
-  TCP reachability never clears a quota (`limited`) cooldown.
+- **Scan TCP** tests TCP reachability of every active proxy. Unreachable proxies are marked dead
+  (`tcp`); TCP reachability never clears a quota (`limited`) cooldown.
 - **Reload** re-reads the pool files from disk, discarding cached state.
-- Each proxy card has **Mark limited** (quota cooldown), **Mark dead** (short cooldown) and
-  **Reset** (clear cooldown / mark ok), with a note when present. Status bar updates, the proxy
-  table and the **Recent OpenCode launches** list follow the worker in real time to within the
-  panel post budget (bridge allocations emit at most one coalesced update per ~750 ms).
-
-The status bar item shows `ocp <ready>/<total>` with a tone based on pool health. Clicking it runs
-**oc-quota: Probe proxies**. The same actions are available from the command palette:
+- **Add proxies** (in the Proxies section) is a multi-line box: paste one proxy per line and press
+  **Add proxies** or `Ctrl+Enter`. Valid new lines are appended to `proxies.txt`; lines that match
+  a proxy already active or disabled are skipped (reported only as a count); invalid lines are
+  reported by line number with a generic reason. The raw lines — which may contain credentials —
+  stay in the proxy files and are never returned to the panel or logged. The box clears after at
+  least one proxy is added.
+- Each **active** proxy card has **Disable** (moves its raw line out of `proxies.txt` into the
+  sibling `<proxyFile>.off`, e.g. `proxies.txt.off`, so `oc-quota` and the CLI ignore it),
+  **Mark limited** (quota cooldown), **Mark dead** (short cooldown) and **Reset** (clear cooldown /
+  mark ok). Each card also has **Remove**, which deletes the line from the active or disabled file.
+  A disabled proxy card shows `disabled · excluded from the pool` with **Enable** (moves the raw
+  line back into `proxies.txt`) and **Remove**. Worker logs and snapshots still never include raw
+  lines or credentials.
+- The worker watches the config directory for changes to `proxies.txt`, `config.json` and the
+  `.off` file and reloads automatically after a short debounce (150 ms), logging `proxy files
+  changed on disk; reloaded`. External edits therefore appear in the panel and in the next
+  launches without pressing **Reload**; **Reload** still forces an immediate re-read.
+- **Recent OpenCode launches** lists the last launch assignments (proxy key, agent, terminal id,
+  Chat UI marker, workspace), capped at 20.
+- The status bar item shows `ocp <ready>/<total>` with a tone based on pool health; its tooltip
+  adds the next proxy, bridge state and auto-rotate mode. Clicking it runs **oc-quota: Probe
+  proxies**. The same actions are available from the command palette:
 
 | Command | Action |
 | --- | --- |
 | `oc-quota: Probe proxies` | Probe ready proxies (starts a background probe) |
-| `oc-quota: Rotate proxy` | Advance the next-proxy pointer and reset live bridge tunnels |
+| `oc-quota: Rotate proxy` | Advance the main bridge's sticky proxy and reset its live tunnels |
 | `oc-quota: Reload pool` | Re-read `proxies.txt`, `state.json` and `config.json` |
+| `oc-quota: Check exit IP` | Request the exit IP through the main bridge and report the proxy used |
 
 ## Settings
 
@@ -124,11 +162,16 @@ The status bar item shows `ocp <ready>/<total>` with a tone based on pool health
 | `opencodePath` | string | `""` | OpenCode executable used by Probe. Empty uses oc-quota's `config.json` `opencode` value or auto-detects. |
 | `whenNoProxy` | `block` \| `direct` | `block` | What to do when no proxy is ready (all cooling or empty pool). `block` refuses launches (and bridge connections) without a ready proxy; `direct` lets OpenCode run and has the bridge connect directly without a proxy. |
 | `probeCount` | integer 1–1000 | `10` | How many ready proxies Probe checks by default. |
-| `bridgePort` | integer 1024–65535 | `43128` | Loopback port of the Chat UI bridge. Changing it restarts the bridge; update OpenCode's Environment line afterwards. |
+| `bridgePort` | integer 1024–65535 | `43128` | Loopback port of the main Chat UI bridge. Changing it restarts the bridge; update OpenCode's Environment line afterwards. Terminal tab bridges always use ephemeral ports. |
+| `bypassHosts` | string | `*.posthog.com,models.dev,registry.npmjs.org,*.sentry.io` | Comma/whitespace-separated host patterns (wildcards `*` and `?` allowed) that the bridge dials directly instead of through the pool. Localhost, single-label names and LAN/private addresses are always direct. Empty disables the extra patterns but never localhost/LAN. |
+| `autoRotate` | `off` \| `turn` \| `interval` | `off` | Automatically rotate the main Chat UI bridge: off, after each OpenCode agent turn ends, or every `autoRotateMinutes`. Only rotates after proxied bridge traffic since the last rotation and when at least two proxies are ready. |
+| `autoRotateMinutes` | integer 1–1440 | `10` | Interval in minutes used when `autoRotate` is `interval`. |
+| `autoScanMinutes` | integer 0–1440 | `15` | Run the background TCP reachability scan on this interval in minutes. `0` turns the scheduled scan off. |
+| `notifyOnFailover` | boolean | `true` | Show an Orca desktop notification when the bridge marks a failing proxy dead and fails over. |
 
 ## How traffic is routed
 
-### Local bridge (`src/bridge.ts`)
+### Main bridge (`src/bridge.ts`)
 
 The worker listens on `127.0.0.1:<bridgePort>` and accepts only loopback clients
 (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`). It speaks:
@@ -138,37 +181,79 @@ The worker listens on `127.0.0.1:<bridgePort>` and accepts only loopback clients
 - plain HTTP proxying in absolute-form, forwarded to the origin as origin-form with
   `Proxy-Connection` and `Proxy-Authorization` stripped.
 
-For a **new client connection** the bridge asks the pool which proxy to use. The first connection
-after startup or a rotate picks the next ready proxy (round-robin over `proxies.txt`, skipping
-cooling proxies) and the bridge **sticks to it**: every further connection from open chats or
-terminals reuses that same proxy without moving the cursor. One Chat UI tab therefore consumes
-one proxy (even though OpenCode opens several tunnels for the API, telemetry and package
-checks), and several tabs share the current sticky proxy. The bridge dials the upstream through
-HTTP, HTTPS, SOCKS4/4a or SOCKS5/5h (credentials included) and pipes bytes both ways.
+For a **new client connection** the bridge first checks whether the target host should bypass the
+pool (see below). Otherwise it asks the pool which proxy to use. The first connection after
+startup, reload or a rotate picks the next ready proxy (round-robin over `proxies.txt`, skipping
+cooling proxies) and the bridge **sticks to it**: every further connection from open Chat UI
+sessions reuses that same proxy without moving the cursor. One Chat UI tab therefore consumes one
+proxy (even though OpenCode opens several tunnels for the API, telemetry and package checks), and
+several Chat UI tabs share the current sticky proxy. The bridge dials the upstream through HTTP,
+HTTPS, SOCKS4/4a or SOCKS5/5h (credentials included) and pipes bytes both ways.
 
 If the upstream cannot be reached, the bridge reports that proxy as `dead` (`bridge: …` note,
 short cooldown), clears the sticky choice and fails over to the following ready proxy within the
-same connection (up to 3 attempts); the sticky pointer then stays on the proxy that worked. If
-the pool is blocked (all cooling in `block` mode) the bridge answers `503 Service Unavailable`;
-in `direct` mode it connects to the target directly. Bad requests get `400`/`431`; unreachable
-origins through a proxy get `502`. The cursor sits on the sticky proxy and is persisted to
-`state.json`, shared with terminals, the panel and the `ocp` CLI.
+same connection (up to 3 attempts); the sticky pointer then stays on the proxy that worked. On
+failure it also calls Orca's `notifications.show` (when `notifyOnFailover` is on and the host API
+is available), throttled to at most once per proxy every 5 seconds; notifications name the proxy
+key and failure note, never credentials. If the pool is blocked (all cooling in `block` mode) the
+bridge answers `503 Service Unavailable`; in `direct` mode it connects to the target directly. Bad
+requests get `400`/`431`; unreachable origins through a proxy get `502`. The cursor sits on the
+sticky proxy and is persisted to `state.json`, shared with terminals, the panel and the `ocp` CLI.
 
-### Terminal launches
+Each bridge keeps the newest 20 tunnel records (`at`, `proxyKey`, `target`, `direct`, `bypass`,
+`attempts`, `failedOver`, `failedProxies`, `active`); the panel merges the main and per-tab
+bridges and shows the newest 20.
 
-1. On a fresh OpenCode launch (`opencode` or `opencode2`), Orca fires the `agent.launch.before`
-   hook before the process starts.
+### Bypass: direct connections
+
+The bridge dials these targets **directly from the bridge process**, never through a proxy:
+
+- Always direct: `localhost`, `*.localhost`, `*.local`, `*.lan`, `*.internal`, `*.home.arpa`,
+  single-label host names without a dot, and loopback/private/link-local IP literals (IPv4
+  `127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `0/8`; IPv6 `::1`, `::`,
+  `fc00::/7`, `fe80::/10`, IPv4-mapped private addresses).
+- Plus `bypassHosts` patterns (case-insensitive, split on commas or whitespace):
+  - `*` and `?` wildcards match the whole host (`*.posthog.com` matches `us.i.posthog.com` but not
+    bare `posthog.com`; use `posthog.com` or `*posthog.com` to include the apex);
+  - a plain pattern matches that host and any subdomain (`models.dev` matches `models.dev` and
+    `api.models.dev`, not `notmodels.dev`);
+  - a pattern starting with a dot matches that suffix and its subdomains (`.example.com` matches
+    `example.com` and `a.example.com`).
+
+The defaults bypass `*.posthog.com`, `models.dev`, `registry.npmjs.org` and `*.sentry.io` so
+telemetry and registry/model-catalogue checks do not spend proxy quota; model API hosts such as
+`opencode.ai` stay proxied. Bypassed connections still pass through the local bridge, are counted
+in Active/Total tunnels and appear in **Recent tunnels** as `direct (bypass)`, but they are not
+attributed as `lastProxyKey` and never select or advance the proxy pool cursor.
+
+### Terminal launches: one bridge and proxy per tab
+
+1. On a fresh OpenCode launch (`opencode` or `opencode2`), Orca fires the
+   `agent.launch.before` hook before the process starts.
 2. The hook checks pool readiness synchronously (no TCP probe or CLI call inside the hook, well
    within its 2-second deadline). If no proxy is ready it refuses the launch with an explanation
    in `block` mode, or passes the launch through untouched in `direct` mode. It also refuses when
-   the bridge is not listening in `block` mode.
-3. Otherwise it injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, their lowercase forms and
-   `NO_PROXY` / `no_proxy` (`localhost,127.0.0.1,::1`) pointing at the **bridge URL** into the
-   terminal environment. It never sets `OPENCODE_CONFIG_DIR`, `OPENCODE_DB` or `ORCA_*`
+   the main bridge is not listening in `block` mode.
+3. Otherwise the hook calls the local service (still inside the hook, no external process) to open
+   an **ephemeral per-tab bridge** on `127.0.0.1:<random free port>`. The tab bridge is pinned to
+   its own **dedicated ready proxy**, chosen round-robin over the ready (not cooling) proxies while
+   preferring a proxy that is not already pinned to another live tab; if there are fewer ready
+   proxies than tabs it reuses one. Up to 24 tab bridges are kept; when opening another, the oldest
+   idle one is stopped, while tabs with active tunnels keep running. If no tab bridge could start
+   (for example no proxy is ready at that instant), the hook falls back to the main bridge URL.
+4. The hook injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, their lowercase forms and
+   `NO_PROXY` / `no_proxy` (`localhost,127.0.0.1,::1`) pointing at the **tab bridge URL** into the
+   terminal environment and records the assignment (terminal id, workspace, agent, dedicated
+   proxy, up to 20 recent). It never sets `OPENCODE_CONFIG_DIR`, `OPENCODE_DB` or `ORCA_*`
    variables and leaves other agents untouched.
-4. The terminal's connections go through the bridge and reuse the current sticky proxy (see
-   above). The launch itself only records which proxy was queued for it. Other agent launches
-   pass through untouched.
+5. The terminal's connections go through its tab bridge to its dedicated proxy. If that proxy
+   fails, the tab bridge reports it `dead` (`bridge: …`) and fails over within the same connection
+   to the next ready proxy, keeping the tab on the new proxy. Other tabs keep their own proxies.
+   Other agent launches pass through untouched.
+
+**Rotate proxy** and auto-rotate act on the **main Chat UI bridge** only. Terminal tab bridges keep
+their dedicated pinned proxy until it fails or cools; **Reload** re-reads the files without
+stopping live terminal tabs, and changing the oc-quota config directory closes tab bridges.
 
 ### Chat UI (structured ACP) launches
 
@@ -179,41 +264,94 @@ binding is terminal-only) and do not fire `agent.launch.before`. Instead:
    opens in the focused workspace and receives focus.
 2. OpenCode's chat process picks up the bridge URL from **Settings → Agents → OpenCode →
    Environment** (or Orca's global HTTP proxy URL) — the one-time setup line shown in the panel.
-3. Its connections arrive at the bridge and stick to its current ready proxy; failures fail
-   over to the next ready proxy exactly like terminal traffic.
+3. Its connections arrive at the main bridge and stick to its current ready proxy. Open Chat UI
+   sessions share that sticky proxy until you rotate, auto-rotate, reload, or the proxy fails
+   (then the bridge fails over to the next ready proxy exactly like terminal traffic).
 
-### Rotating proxies
+### Rotating proxies, auto-rotate and background scan
 
 **Rotate proxy** (panel button, command palette, or `pool.rotate`) advances the pointer from the
 current sticky proxy to the following ready proxy, persists it as the new sticky proxy, and calls
-`bridge.closeTunnels()`, which destroys the client and upstream sockets of every active tunnel.
-The chat or terminal reconnects its next request through the new proxy; connections after that
-stick to the new proxy too. Existing in-flight streams are interrupted by design — that is what
-makes rotation affect an already-open Chat UI session. **Reload** clears the sticky choice and
-re-reads the cursor from `state.json`.
+`bridge.closeTunnels()` on the **main** bridge, which destroys the client and upstream sockets of
+every active main-bridge tunnel. The Chat UI reconnects its next request through the new proxy;
+connections after that stick to the new proxy too. Existing in-flight Chat UI streams are
+interrupted by design — that is what makes rotation affect an already-open Chat UI session.
+**Reload** clears the sticky choice and re-reads the cursor from `state.json`.
+
+**Auto-rotate** (`autoRotate`, default `off`) automates the same main-bridge rotation:
+
+- `turn` — after each turn. The worker subscribes to Orca's `agent.status.changed` event. When an
+  event reports `state: "done"` for a structured chat session (pane key starting with
+  `structured-agent-session-`) or for a terminal launched through the hook with a matching
+  `terminalId`, the service arms a 1.2-second grace timer (coalescing quick consecutive events)
+  and then rotates.
+- `interval` — every `autoRotateMinutes` minutes (1–1440, default 10), measured from service start
+  or the last settings change; the next tick is shown in the panel.
+
+Both modes rotate only when **proxied** bridge traffic occurred since the last rotation (bypassed
+or direct connections do not count) and at least **two** ready proxies exist. Otherwise they skip
+and record why in `autoRotate.lastReason` (for example
+`turn end: no proxied traffic since last rotation` or `turn end: needs at least two ready proxies`),
+which is shown next to **Auto-rotate** in the panel. Successful rotations log
+`auto-rotated proxy (...) to <key>`, persist the cursor, reset active main-bridge tunnels and
+update `lastAt` / `lastReason`. Manual **Rotate proxy** resets the traffic flag too. Terminal
+tab bridges are not auto-rotated.
+
+**Background TCP scan** (`autoScanMinutes`, default 15, `0` = off) runs the same TCP
+reachability check as **Scan TCP** for every active proxy on that interval, but only when no probe
+or scan is already running (a tick during a running job is skipped and the next tick is scheduled
+from then). Unreachable proxies are marked dead with the `tcp` note on the short cooldown; reachable
+proxies are marked ok, and TCP checks never clear a quota (`limited`) cooldown. The panel shows the
+interval and next run time.
 
 ### Limitations
 
+- **Terminal tabs do not share Chat UI's sticky proxy** and **Rotate proxy** / auto-rotate do not
+  change a live terminal tab's bridge; each fresh terminal launch opens its own ephemeral bridge
+  pinned to its dedicated proxy (round-robin, reusing a proxy when there are fewer ready proxies
+  than tabs). Terminal launches only get a dedicated bridge while the worker is running.
 - **Resume and restore** of an existing terminal reopen the saved session with its original
-  environment (which contains the bridge URL from its first launch, so it still uses the pool
-  while the bridge is running). A resumed session keeps the old proxy mode if Orca's global HTTP
-  proxy was used instead of the Environment line.
+  environment (which contains its first tab-bridge URL, e.g. `http://127.0.0.1:54321`). If that
+  ephemeral bridge is gone after a worker restart, the resumed session cannot reach the pool again;
+  launch a fresh terminal through the hook instead. A resumed session also keeps the old proxy mode
+  if Orca's global HTTP proxy URL was used instead of the Environment line.
 - **Chat UI needs the one-time Environment line (or global proxy URL)**. The plugin cannot write
   Orca's global settings or `agentDefaultEnv`, and Orca's own `agent.launch.before` hook does not
   fire for ACP sessions. Without either setting, Chat UI traffic bypasses the bridge.
 - The panel's Environment line targets OpenCode only (`agentDefaultEnv['opencode']`). A chat
   agent other than OpenCode keeps its own environment.
+- **Auto-rotate per turn** depends on Orca delivering `agent.status.changed` `done` events for the
+  tracked pane/terminal; terminal turns are only recognized when the event carries the recorded
+  `terminalId`. Auto-rotate also stays idle when there has been no proxied bridge traffic since the
+  last rotation or fewer than two ready proxies remain.
+- **Bypass is host-based** (CONNECT host or absolute-URL host). The bridge resolves and dials
+  bypassed hosts locally from the plugin worker; a host name that resolves to a private address is
+  still matched by name unless it is a literal, `.local`-style name, `localhost` or single-label.
+  Directly dialed hosts are not protected by a proxy.
 - The bridge only relays TCP over HTTP proxy semantics. If Orca's OpenCode integration ever
   requires direct WebSocket connections from the main process or a non-proxy-aware client, those
   connections will not use the pool.
 - A proxy is chosen by list cursor and cooldown state, not by live reachability at launch time.
   Run **Scan TCP** or **Probe** to refresh reachability and quota state. Bridge failures mark a
-  proxy dead on the short cooldown and fail over within the same connection.
+  proxy dead on the short cooldown and fail over within the same connection. Terminal tab bridges
+  start with the proxy pinned when the tab opened; if that proxy later dies, the tab fails over on
+  its next failed connection.
 - **Probe** performs real model requests through each proxy and consumes quota from limited
-  proxies; it runs in the background and stops cleanly when the worker is deactivated.
-- Proxy URLs are never sent to the panel, status bar or plugin logs — only keys such as
-  `203.0.113.10:8080`, targets and status/notes. Plain HTTP requests are not TLS-protected on the
-  loopback hop, but they stay on `127.0.0.1`; HTTPS tunnels are forwarded as opaque bytes.
+  proxies; it runs in the background and stops cleanly when the worker is deactivated. Background
+  TCP scan opens plain TCP connections (no model request, no quota use).
+- **Check exit IP** sends a plain HTTP request to `http://api.ipify.org/` through the main bridge
+  (12-second timeout). The request is unencrypted on the final hop from proxy/worker to ipify; the
+  returned IP is shown in the panel, logged, and attributed to the proxy that carried it (`direct`
+  if the bridge connected directly). It checks the main Chat UI bridge only.
+- Failover notifications are best effort: they require Orca's `notifications.show` host API and
+  are throttled to at most one notification per proxy every 5 seconds, so repeated failures of
+  the same proxy within that window are silent (status still updates and is logged). If Orca or the
+  OS suppresses notifications, nothing pops up.
+- Proxy URLs and raw proxy lines are never sent to the panel, status bar or plugin logs — only keys
+  such as `203.0.113.10:8080`, targets and status/notes. Plain HTTP requests are not TLS-protected
+  on the loopback hop, but they stay on `127.0.0.1`; HTTPS tunnels are forwarded as opaque bytes.
+- Disabled proxies are kept in plain text in `<proxyFile>.off` next to `proxies.txt` (same
+  credentials protection as `proxies.txt`; the plugin writes both with private permissions).
 - Set `OCP_ORCA_CLI` to override which Orca CLI the worker runs. On Windows only `orca.exe` is
   auto-detected on `PATH`; a `.cmd` shim is not used.
 
@@ -231,12 +369,16 @@ socks5://user:pass@[2001:db8::1]:1080
 
 Supported schemes are `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5h` (default
 `http`). Proxy files and state files are read from the configured oc-quota directory, respecting
-`proxyFile` / `stateFile` overrides in `config.json`.
+`proxyFile` / `stateFile` overrides in `config.json`. Disabling a proxy in the panel moves its raw
+line to `<proxyFile>.off` (for example `proxies.txt.off`); **Enable** moves it back, and
+**Remove** deletes it from whichever file holds it. You can edit these files directly while Orca
+runs; the worker reloads on change.
 
 ## Troubleshooting
 
 - **"proxy file not found" / "proxy list is empty"** — check the **oc-quota config directory**
-  setting or run `ocp init` / create `~/.config/ocp/proxies.txt`.
+  setting or run `ocp init` / create `~/.config/ocp/proxies.txt` (or paste lines into **Add
+  proxies** in the panel).
 - **"No ready oc-quota proxy"** — every proxy is cooling, dead or the list is empty. Run **Probe**
   or **Scan TCP**, wait for cooldowns, or set **When no proxy is ready** to `direct`.
 - **Bridge card shows `Error` / "bridge port 43128 is already in use"** — another process (or a
@@ -251,7 +393,42 @@ Supported schemes are `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5
   sure its **Environment** field contains the bridge line (press Enter to save), or set Orca's
   global HTTP proxy URL to the bridge URL. Then start a new chat session so the ACP process is
   spawned with the new environment. In the panel, **Active tunnels** / **total** must rise when
-  the chat makes a request; `total: 0` means its traffic never reached the bridge.
+  the chat makes a request; `total: 0` means its traffic never reached the bridge. Use **Check exit
+  IP** to confirm the public IP and the proxy key serving the main bridge.
+- **A telemetry/registry host shows as `direct (bypass)` and uses no proxy** — expected for
+  localhost/LAN and hosts matching `bypassHosts` (`*.posthog.com`, `models.dev`,
+  `registry.npmjs.org`, `*.sentry.io` by default). Remove the pattern from **Direct bypass hosts**
+  in Settings to send it through the pool, or add a pattern (e.g. `posthog.com` to include the
+  apex, since `*.posthog.com` matches only subdomains). An empty `bypassHosts` still keeps
+  localhost/LAN direct so the bridge remains reachable on loopback.
+- **Auto-rotate never fires** — it is `off` by default; set **Auto-rotate proxy** in Settings. It
+  also requires proxied bridge traffic since the last rotation and at least two ready proxies.
+  Check the line next to **Auto-rotate** in the panel for the last skip reason (`no proxied traffic
+  since last rotation`, `needs at least two ready proxies`, etc.). Per-turn mode only reacts to
+  OpenCode Chat UI sessions or terminals launched through the hook; manual **Rotate proxy** always
+  works while a second ready proxy exists. Auto-rotate only affects the main Chat UI bridge.
+- **Rotate proxy says "no proxy ready to rotate to (all cooling)"** — no other proxy is ready;
+  add proxies, reset one manually, or wait for a cooldown.
+- **A proxy still appears in the list after I disabled/removed it** — disabling moves it to
+  `<proxyFile>.off` and keeps showing it with a `disabled` badge until you **Enable** (moves back
+  to `proxies.txt`) or **Remove** (deletes it permanently). Disabled proxies stay excluded from
+  ready/total counts, scans, probes and launches. Edits made directly to the files are picked up
+  by the watcher; press **Reload** if a file system event was missed.
+- **Add proxies reports invalid lines or skips some** — invalid lines show only their line number
+  and a generic format hint (never the line text, because it may contain credentials); fix the
+  format to `host:port`, `user:pass@host:port` or `scheme://user:pass@host:port`. Skipped lines
+  already exist in `proxies.txt` or `proxies.txt.off` (same proxy key).
+- **Exit check failed** — the main bridge may not be listening, `api.ipify.org:80` may be
+  unreachable through the current route, or the check timed out after 12 s. Look at **Recent
+  tunnels** for the `api.ipify.org:80` entry and the worker logs. An `Exit IP … (direct)` result
+  means the main bridge connected directly (for example `direct` mode with no ready proxy).
+- **No desktop notification on failover** — make sure **Notify on proxy failover** is enabled and
+  Orca's notifications are not muted; the plugin also throttles repeats for the same proxy to one
+  per 5 seconds. Failover still happens and the proxy is marked `dead` with a `bridge: …` note;
+  worker logs record `notification failed` if Orca rejected the call.
+- **Background TCP scan runs on its own** — set **Background TCP scan (minutes)** to `0` to turn
+  the scheduled scan off; **Scan TCP** still works manually. Scheduled ticks are skipped while a
+  probe or scan is already running.
 - **"The Orca CLI (\"orca\") was not found on PATH"** — the worker could not find `orca.exe` /
   `orca`; make sure Orca's `resources/bin` directory is on `PATH` or set `OCP_ORCA_CLI` to the
   executable.
@@ -260,8 +437,10 @@ Supported schemes are `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5
   error instead of counting it as a chat launch.
 - **"opencode binary not found"** — set **OpenCode binary for probe** in Settings to the full path
   of the `opencode` executable.
-- **Rotate proxy says "no proxy ready to rotate to (all cooling)"** — no proxy is currently ready;
-  add proxies, reset one manually, or wait for a cooldown.
+- OS firewall prompts for Orca/Node listening on loopback ports: the main bridge uses
+  `127.0.0.1:<bridgePort>` and each terminal tab bridge uses an ephemeral `127.0.0.1` port; both
+  bind loopback only. If a firewall blocks them, terminals fall back to the main bridge URL where
+  possible.
 - Worker logs are available in Orca's plugin logs (`orca plugin logs`).
 
 ## Development
@@ -278,19 +457,27 @@ orca plugin dev watch .     # load the folder into Orca and stream logs/reloads
 
 Source layout:
 
-- `src/worker.ts` — worker activation, `agent.launch.before` hook, panel RPC handlers (`pool.launch`
-  opens Orca Chat UI), commands, status bar.
-- `src/bridge.ts` — `PoolBridge`: loopback HTTP proxy, CONNECT/plain HTTP/HTTP(S)/SOCKS upstream
-  dialing, failover, tunnel lifecycle.
+- `src/worker.ts` — worker activation, `agent.launch.before` hook (per-tab bridge + dedicated
+  proxy), `agent.status.changed` turn-end trigger, panel RPC handlers (`pool.launch` opens Orca
+  Chat UI, proxy add/remove/disable/enable, `pool.checkExit`), commands, failover notifications,
+  status bar.
+- `src/bridge.ts` — `PoolBridge`: loopback HTTP proxy, bypass branch, CONNECT/plain
+  HTTP/HTTP(S)/SOCKS upstream dialing, failover, recent tunnel records, tunnel lifecycle.
+- `src/pool-service.ts` — pool snapshot, synchronous sticky pick, per-tab bridges, cursor
+  persistence, rotate, auto-rotate timers, background TCP scan timer, exit IP check, proxy file
+  edits/watch, report, probe runner, lifecycle and cleanup.
+- `src/bypass.ts` — always-direct host checks and `bypassHosts` pattern matcher.
+- `src/proxy-files.ts` — reads/edits `proxies.txt` and `<proxyFile>.off` without exposing raw
+  lines.
+- `src/exit-check.ts` — requests the exit IP through the local bridge's CONNECT tunnel.
 - `src/chat-launch.ts` — locates the Orca CLI, builds `agent launch --surface chat` arguments and
   parses/validates the JSON launch receipt (rejects terminal fallbacks).
-- `src/pool-service.ts` — pool snapshot, synchronous pick, cursor persistence, rotate, report,
-  TCP scan, probe runner, bridge lifecycle and cleanup.
 - `src/ocp/` — vendored/adapted oc-quota core (config, proxy parsing, state, lock, files, TCP,
   classification, process runner, OpenCode discovery, probe helpers) and its tests.
 - `src/panel.tsx` — Orca declarative panel (`components` UI, no build step).
 - `src/protocol.ts` / `src/types.ts` — typed panel ↔ worker contract and snapshot shape.
-- `src/test-utils.ts` — fake HTTP/SOCKS5 upstream proxies and tunnel client for tests.
+- `src/test-utils.ts` — fake HTTP/SOCKS5 upstream proxies, fake HTTP servers and tunnel client for
+  tests.
 - `src/panel.check.ts` and `src/fixtures/sample/` — `orca plugin check` scenarios for an empty
   pool and a loaded pool with one limited proxy.
 

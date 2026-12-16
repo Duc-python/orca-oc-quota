@@ -1,13 +1,31 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-import type { PoolSnapshot, ReportStatus } from './types'
+import type { AddProxiesAnswer, PoolSnapshot, ReportStatus } from './types'
 
-export type { AssignmentView, BridgeView, JobView, PoolSnapshot, PoolSummary, ProxyView, ReportStatus, WhenNoProxy } from './types'
+export type {
+  AddProxiesAnswer,
+  AssignmentView,
+  AutoRotateMode,
+  AutoRotateView,
+  BridgeView,
+  ExitCheckView,
+  HealthCheckView,
+  JobView,
+  PoolSnapshot,
+  PoolSummary,
+  ProxyListIssue,
+  ProxyView,
+  ReportStatus,
+  TunnelView,
+  WhenNoProxy
+} from './types'
 
 export type LaunchAnswer = {
   sessionId: string
   handle: string
   snapshot: PoolSnapshot
 }
+
+export type AddProxiesOutput = AddProxiesAnswer & { snapshot: PoolSnapshot }
 
 declare module 'orca' {
   interface PluginRequests {
@@ -25,6 +43,16 @@ declare module 'orca' {
     'pool.scan': { output: PoolSnapshot }
     /** Open OpenCode in Orca Chat UI (structured ACP) in the focused workspace. */
     'pool.launch': { input: { agent?: 'opencode' | 'opencode2' }; output: LaunchAnswer }
+    /** Parse pasted proxy lines, append new ones to proxies.txt and report keys (never raw lines). */
+    'pool.proxies.add': { input: { text: string }; output: AddProxiesOutput }
+    /** Remove a proxy line from the active or disabled proxy file. */
+    'pool.proxies.remove': { input: { key: string }; output: PoolSnapshot }
+    /** Move an active proxy line to the disabled file (excluded from pool/cursor). */
+    'pool.proxies.disable': { input: { key: string }; output: PoolSnapshot }
+    /** Move a disabled proxy line back into proxies.txt. */
+    'pool.proxies.enable': { input: { key: string }; output: PoolSnapshot }
+    /** Check the exit IP by making a request through the live local bridge. */
+    'pool.checkExit': { input: Record<string, never>; output: PoolSnapshot }
   }
   interface PluginPanelEvents {
     /** Posted by the worker when the pool snapshot changes. */

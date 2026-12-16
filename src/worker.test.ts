@@ -4,8 +4,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
+import { PoolService } from './pool-service'
 import type { PoolSnapshot } from './types'
-import { openBridgeTunnel, startFakeHttpProxy, unusedPort } from './test-utils'
+import { openBridgeTunnel, startFakeHttpProxy, startRelayingHttpProxy, unusedPort } from './test-utils'
 
 type Fixture = {
   dir: string
@@ -112,31 +113,38 @@ test('hook injects the local bridge env and records the queued next proxy', asyn
       assert.equal(current.bridge.listening, true)
       return current
     })
-    const bridgeUrl = snapWithBridge.bridge.url
-    assert.match(bridgeUrl, /^http:\/\/127\.0\.0\.1:\d+$/)
+    const mainBridgeUrl = snapWithBridge.bridge.url
+    assert.match(mainBridgeUrl, /^http:\/\/127\.0\.0\.1:\d+$/)
 
     const first = await worker.hooks.fire('agent.launch.before', launchEvent())
     assert.equal(first.kind, 'continue')
     if (first.kind !== 'continue') return
     const env1 = first.event.env
-    assert.equal(env1.HTTPS_PROXY, bridgeUrl)
-    assert.equal(env1.HTTP_PROXY, bridgeUrl)
-    assert.equal(env1.ALL_PROXY, bridgeUrl)
-    assert.equal(env1.https_proxy, bridgeUrl)
-    assert.equal(env1.http_proxy, bridgeUrl)
-    assert.equal(env1.all_proxy, bridgeUrl)
+    const firstBridgeUrl = env1.HTTPS_PROXY
+    assert.match(firstBridgeUrl, /^http:\/\/127\.0\.0\.1:\d+$/)
+    // Terminal tabs get their own ephemeral loopback bridge, not the shared Chat UI port.
+    assert.notEqual(firstBridgeUrl, mainBridgeUrl)
+    assert.equal(env1.HTTP_PROXY, firstBridgeUrl)
+    assert.equal(env1.ALL_PROXY, firstBridgeUrl)
+    assert.equal(env1.https_proxy, firstBridgeUrl)
+    assert.equal(env1.http_proxy, firstBridgeUrl)
+    assert.equal(env1.all_proxy, firstBridgeUrl)
     assert.equal(env1.NO_PROXY, 'localhost,127.0.0.1,::1')
     assert.equal(env1.no_proxy, 'localhost,127.0.0.1,::1')
     assert.equal(env1.KEEP_ME, '1')
     assert.equal(env1.OPENCODE_CONFIG_DIR, undefined)
     assert.equal(env1.OPENCODE_DB, undefined)
 
-    // Launches queue for the bridge; the cursor only advances when a tunnel
-    // actually allocates its upstream proxy, so all queued launches report the
-    // same next ready proxy (18082 is cooling, so 18081).
+    // A second terminal tab gets another dedicated bridge pinned to the next
+    // ready proxy (18082 is cooling, so the tabs take 18081 and 18083).
     const second = await worker.hooks.fire('agent.launch.before', launchEvent({ terminalId: 't2' }))
     assert.equal(second.kind, 'continue')
-    if (second.kind === 'continue') assert.equal(second.event.env.HTTPS_PROXY, bridgeUrl)
+    if (second.kind === 'continue') {
+      const secondUrl = second.event.env.HTTPS_PROXY
+      assert.match(secondUrl, /^http:\/\/127\.0\.0\.1:\d+$/)
+      assert.notEqual(secondUrl, firstBridgeUrl)
+      assert.notEqual(secondUrl, mainBridgeUrl)
+    }
 
     // Non-OpenCode agents pass through untouched.
     const other = await worker.hooks.fire(
@@ -153,7 +161,7 @@ test('hook injects the local bridge env and records the queued next proxy', asyn
     assert.equal(snap.nextProxyKey, '127.0.0.1:18081')
     assert.deepEqual(
       snap.assignments.map((entry) => entry.proxyKey),
-      ['127.0.0.1:18081', '127.0.0.1:18081']
+      ['127.0.0.1:18083', '127.0.0.1:18081']
     )
     assert.deepEqual(
       snap.assignments.map((entry) => entry.terminalId),
@@ -167,7 +175,7 @@ test('hook injects the local bridge env and records the queued next proxy', asyn
     assert.equal(serialized.includes('http://127.0.0.1:18082'), false)
     assert.equal(worker.logs.join('\n').includes('user:pass'), false)
     assert.equal(JSON.stringify(worker.posts).includes('user:pass'), false)
-    assert.ok(worker.logs.some((line) => line.includes(`bridge ${bridgeUrl}`)))
+    assert.ok(worker.logs.some((line) => line.includes(`bridge ${firstBridgeUrl}`)))
   } finally {
     await worker?.deactivate()
     fixture.cleanup()
@@ -425,6 +433,55 @@ test('bridge marks an unreachable upstream dead and fails over to the next ready
     assert.equal(snap.bridge.lastProxyKey, goodKey)
     assert.equal(snap.bridge.lastTarget, 'example.com:443')
     assert.equal(snap.nextProxyKey, goodKey)
+    const recent = snap.bridge.recentTunnels[0]
+    assert.equal(recent?.failedOver, true)
+    assert.equal(recent?.attempts, 2)
+    assert.deepEqual(recent?.failedProxies, [deadKey])
+    assert.equal(recent?.proxyKey, goodKey)
+    // A failover shows a desktop notification naming the dead proxy key.
+    const notifications = mounted.host.callsOf('notifications.show')
+    assert.equal(notifications.length, 1)
+    const notice = notifications[0] as { title?: string; body?: string }
+    assert.match(notice.title ?? '', /oc-quota proxy failed/)
+    assert.match(notice.body ?? '', new RegExp(deadKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    assert.match(notice.body ?? '', /failing over/)
+
+    // A bypassed loopback request uses direct TCP without touching the pool.
+    const httpServer = net.createServer((socket) => {
+      socket.once('data', () => {
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ndirect-ok')
+      })
+    })
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()))
+    const httpAddress = httpServer.address()
+    const httpPort = typeof httpAddress === 'object' && httpAddress ? httpAddress.port : 0
+    try {
+      const client = net.connect({ host: '127.0.0.1', port: state.bridge.port })
+      let response = ''
+      client.on('data', (chunk: Buffer) => {
+        response += chunk.toString('latin1')
+      })
+      await new Promise<void>((resolve) => client.once('connect', () => resolve()))
+      client.write(
+        `GET http://127.0.0.1:${httpPort}/hello HTTP/1.1\r\nHost: 127.0.0.1:${httpPort}\r\nConnection: close\r\n\r\n`
+      )
+      await waitFor(() => {
+        assert.match(response, /direct-ok/)
+      })
+      client.destroy()
+      const afterBypass: PoolSnapshot = await waitFor(async () => {
+        const current: PoolSnapshot = await worker!.request('pool.status')
+        assert.equal(current.bridge.totalTunnels, 2)
+        return current
+      })
+      assert.equal(afterBypass.bridge.recentTunnels[0]?.bypass, true)
+      assert.equal(afterBypass.bridge.recentTunnels[0]?.direct, true)
+      assert.equal(afterBypass.bridge.recentTunnels[0]?.target, `127.0.0.1:${httpPort}`)
+      assert.equal(afterBypass.bridge.recentTunnels[0]?.proxyKey, null)
+      assert.equal(upstream.requests.length, 1)
+    } finally {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+    }
     tunnel.close()
     await tunnel.closed
   } finally {
@@ -596,5 +653,259 @@ test('Probe runs OpenCode in isolated config/db and classifies its exit', async 
     await worker?.deactivate()
     fixture.cleanup()
     await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('auto-rotate after each turn moves the sticky Chat UI proxy to the next ready proxy', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  const fixture = makeFixture([keyA, keyB])
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  try {
+    const mounted = await mountFor(fixture, { settings: { autoRotate: 'turn' } })
+    worker = mounted.worker
+    const first = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.bridge.listening, true)
+      return current
+    })
+    assert.equal(first.autoRotate.mode, 'turn')
+    assert.equal(first.autoRotate.nextAt, null)
+
+    const t1 = await openBridgeTunnel(first.bridge.url, 'api.example.com:443')
+    t1.write('turn-1')
+    assert.equal(await t1.nextData(), 'turn-1')
+    assert.equal(upstreamA.requests.length, 1)
+
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-1',
+      paneKey: 'structured-agent-session-ses-1',
+      state: 'done',
+      receivedAt: Date.now()
+    })
+    const rotated = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.match(current.autoRotate.lastReason ?? '', /turn end/)
+      assert.equal(current.nextProxyKey, keyB)
+      return current
+    }, 8000)
+    assert.ok(rotated.autoRotate.lastAt !== null)
+    await t1.closed
+    assert.equal(JSON.parse(fs.readFileSync(fixture.stateFile, 'utf8')).cursor, 1)
+    assert.ok(worker.logs.some((line) => line.includes('auto-rotated proxy')))
+
+    const t2 = await openBridgeTunnel(first.bridge.url, 'api.example.com:443')
+    t2.write('turn-2')
+    assert.equal(await t2.nextData(), 'turn-2')
+    assert.equal(upstreamA.requests.length, 1)
+    assert.equal(upstreamB.requests.length, 1)
+    t2.close()
+    await t2.closed
+  } finally {
+    await worker?.deactivate()
+    fixture.cleanup()
+    await upstreamA.close()
+    await upstreamB.close()
+  }
+})
+
+test('auto-rotate interval and background scan timers are scheduled and cleared by configure', async () => {
+  const fixture = makeFixture(['127.0.0.1:18081'])
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: 0,
+    autoRotate: 'interval',
+    autoRotateMinutes: 5,
+    autoScanMinutes: 7
+  })
+  try {
+    const snap = service.snapshot()
+    assert.equal(snap.autoRotate.mode, 'interval')
+    assert.equal(snap.autoRotate.intervalMinutes, 5)
+    assert.equal((snap.autoRotate.nextAt ?? 0) > Date.now(), true)
+    assert.equal(snap.healthCheck.minutes, 7)
+    assert.equal((snap.healthCheck.nextAt ?? 0) > Date.now(), true)
+    assert.ok(snap.bypassHosts.includes('*.posthog.com'))
+    assert.ok(snap.bypassHosts.includes('models.dev'))
+    assert.equal(snap.exitCheck.status, 'idle')
+
+    const off = service.configure({ autoRotate: 'off', autoScanMinutes: 0 })
+    assert.equal(off.autoRotate.mode, 'off')
+    assert.equal(off.autoRotate.nextAt, null)
+    assert.equal(off.healthCheck.nextAt, null)
+  } finally {
+    await service.dispose()
+    fixture.cleanup()
+  }
+})
+
+test('pool proxy edits add, disable, enable, remove lines and auto-reload external changes', async () => {
+  const fixture = makeFixture(['http://user:pass@127.0.0.1:18081'])
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  try {
+    const mounted = await mountFor(fixture)
+    worker = mounted.worker
+    const added = await worker.request('pool.proxies.add', {
+      text: '127.0.0.1:18082\nhttp://user:pass@127.0.0.1:18081\nnot a proxy\n# comment\nsocks5://user:secret@127.0.0.1:1080'
+    })
+    assert.deepEqual(added.added, ['127.0.0.1:18082', '127.0.0.1:1080'])
+    assert.equal(added.skipped, 1)
+    assert.equal(added.invalid.length, 1)
+    assert.equal(added.invalid[0].line, 3)
+    assert.match(added.invalid[0].reason, /not a valid proxy/)
+    assert.equal(JSON.stringify(added).includes('secret'), false)
+    assert.equal(JSON.stringify(added).includes('not a proxy'), false)
+    assert.equal(added.snapshot.pool.total, 3)
+    assert.equal(added.snapshot.pool.ready, 3)
+    const rawActive = fs.readFileSync(fixture.proxiesFile, 'utf8')
+    assert.match(rawActive, /127\.0\.0\.1:18082/)
+    assert.match(rawActive, /socks5:\/\/user:secret@127\.0\.0\.1:1080/)
+
+    let snap = await worker.request('pool.proxies.disable', { key: '127.0.0.1:18081' })
+    assert.equal(snap.pool.total, 2)
+    const disabled = snap.proxies.find((proxy) => proxy.key === '127.0.0.1:18081')
+    assert.equal(disabled?.disabled, true)
+    assert.equal(disabled?.status, 'disabled')
+    assert.notEqual(snap.nextProxyKey, '127.0.0.1:18081')
+    assert.equal(fs.readFileSync(fixture.proxiesFile, 'utf8').includes('18081'), false)
+    const offFile = `${fixture.proxiesFile}.off`
+    assert.match(fs.readFileSync(offFile, 'utf8'), /user:pass@127\.0\.0\.1:18081/)
+    assert.equal(JSON.stringify(snap).includes('user:pass'), false)
+    assert.equal(worker.logs.join('\n').includes('user:pass'), false)
+    assert.equal(worker.logs.join('\n').includes('secret'), false)
+    assert.equal(JSON.stringify(worker.posts).includes('user:pass'), false)
+
+    snap = await worker.request('pool.proxies.enable', { key: '127.0.0.1:18081' })
+    assert.equal(snap.pool.total, 3)
+    assert.equal(snap.proxies.find((proxy) => proxy.key === '127.0.0.1:18081')?.disabled, false)
+
+    snap = await worker.request('pool.proxies.remove', { key: '127.0.0.1:18082' })
+    assert.equal(snap.pool.total, 2)
+    assert.equal(fs.readFileSync(fixture.proxiesFile, 'utf8').includes('18082'), false)
+    await assert.rejects(
+      () => worker!.request('pool.proxies.remove', { key: 'missing:1' }),
+      /proxy not found/
+    )
+    await assert.rejects(
+      () => worker!.request('pool.proxies.disable', { key: 'missing:1' }),
+      /active proxy not found/
+    )
+
+    // An external edit to proxies.txt is picked up by the file watcher.
+    fs.appendFileSync(fixture.proxiesFile, '127.0.0.1:18083\n')
+    const watched = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.ok(current.proxies.some((proxy) => proxy.key === '127.0.0.1:18083'))
+      return current
+    }, 5000)
+    assert.equal(watched.pool.total, 3)
+  } finally {
+    await worker?.deactivate()
+    fixture.cleanup()
+  }
+})
+
+test('exit check requests the IP through the live bridge and reports the proxy used', async () => {
+  const httpServer = net.createServer((socket) => {
+    let seen = ''
+    socket.on('data', (chunk: Buffer) => {
+      seen += chunk.toString('latin1')
+      if (seen.includes('\r\n\r\n')) {
+        socket.end(
+          'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\n203.0.113.77'
+        )
+      }
+    })
+  })
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()))
+  const httpAddress = httpServer.address()
+  const httpPort = typeof httpAddress === 'object' && httpAddress ? httpAddress.port : 0
+  const relay = await startRelayingHttpProxy(httpPort)
+  const key = `127.0.0.1:${relay.port}`
+  const fixture = makeFixture([key])
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: 0,
+    exitCheckTarget: { host: 'api.ipify.org', port: 80, path: '/' }
+  })
+  try {
+    await waitFor(() => {
+      assert.equal(service.snapshot().bridge.listening, true)
+    })
+    const snap = await service.checkExit()
+    assert.equal(snap.exitCheck.status, 'ok')
+    assert.equal(snap.exitCheck.ip, '203.0.113.77')
+    assert.equal(snap.exitCheck.proxyKey, key)
+    assert.equal(typeof snap.exitCheck.latencyMs, 'number')
+    assert.equal(relay.requests.length, 1)
+    assert.equal(relay.requests[0]?.target, 'api.ipify.org:80')
+    assert.equal(snap.bridge.recentTunnels[0]?.target, 'api.ipify.org:80')
+    assert.equal(snap.bridge.recentTunnels[0]?.proxyKey, key)
+    assert.equal(snap.bridge.totalTunnels, 1)
+  } finally {
+    await service.dispose()
+    fixture.cleanup()
+    await relay.close()
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+  }
+})
+
+test('each terminal tab bridge routes through its own dedicated proxy', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  const fixture = makeFixture([keyA, keyB])
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  try {
+    const mounted = await mountFor(fixture)
+    worker = mounted.worker
+    const status: PoolSnapshot = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.bridge.listening, true)
+      return current
+    })
+    const first = await worker.hooks.fire('agent.launch.before', launchEvent())
+    const second = await worker.hooks.fire('agent.launch.before', launchEvent({ terminalId: 't2' }))
+    assert.equal(first.kind, 'continue')
+    assert.equal(second.kind, 'continue')
+    if (first.kind !== 'continue' || second.kind !== 'continue') return
+    const url1 = first.event.env.HTTPS_PROXY
+    const url2 = second.event.env.HTTPS_PROXY
+    assert.notEqual(url1, url2)
+    assert.notEqual(url1, status.bridge.url)
+
+    const t1 = await openBridgeTunnel(url1, 'api.example.com:443')
+    t1.write('one')
+    assert.equal(await t1.nextData(), 'one')
+    const t2 = await openBridgeTunnel(url2, 'api.example.com:443')
+    t2.write('two')
+    assert.equal(await t2.nextData(), 'two')
+    assert.equal(upstreamA.requests.length, 1)
+    assert.equal(upstreamA.requests[0]?.target, 'api.example.com:443')
+    assert.equal(upstreamB.requests.length, 1)
+    assert.equal(upstreamB.requests[0]?.target, 'api.example.com:443')
+
+    const snap: PoolSnapshot = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.bridge.totalTunnels, 2)
+      return current
+    })
+    assert.equal(snap.bridge.recentTunnels.length, 2)
+    assert.deepEqual(
+      snap.assignments.map((entry) => entry.proxyKey),
+      [keyB, keyA]
+    )
+    t1.close()
+    t2.close()
+    await t1.closed
+    await t2.closed
+  } finally {
+    await worker?.deactivate()
+    fixture.cleanup()
+    await upstreamA.close()
+    await upstreamB.close()
   }
 })

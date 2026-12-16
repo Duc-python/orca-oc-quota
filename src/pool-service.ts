@@ -18,17 +18,39 @@ import { proxyAlive } from './ocp/net'
 import { classify, clean } from './ocp/classify'
 import { killAllProcesses, runProcess } from './ocp/process'
 import { findOpencode } from './ocp/opencode'
-import { NO_PROXY, mapLimit, probeConfig, proxyEnv } from './ocp/probe-utils'
+import { mapLimit, probeConfig, proxyEnv } from './ocp/probe-utils'
 import { PoolBridge, type BridgeAllocation, type BridgeState } from './bridge'
+import { createBypassMatcher, DEFAULT_BYPASS_HOSTS, parseBypassPatterns } from './bypass'
+import {
+  addProxyLines,
+  disabledProxyFile,
+  readProxyEntries,
+  removeProxy,
+  setProxyDisabled
+} from './proxy-files'
+import {
+  checkExitThroughBridge,
+  DEFAULT_EXIT_CHECK_TARGET,
+  type ExitCheckTarget
+} from './exit-check'
 import type {
+  AddProxiesAnswer,
   AssignmentView,
+  AutoRotateMode,
+  AutoRotateView,
   BridgeView,
+  ExitCheckView,
+  HealthCheckView,
   JobView,
   PoolSnapshot,
   ProxyView,
   ReportStatus,
+  TunnelView,
   WhenNoProxy
 } from './types'
+
+const MAX_TAB_BRIDGES = 24
+const AUTO_TURN_GRACE_MS = 1200
 
 export type PoolServiceOptions = {
   configDir?: string
@@ -36,7 +58,14 @@ export type PoolServiceOptions = {
   whenNoProxy?: WhenNoProxy
   probeCount?: number
   bridgePort?: number
+  bypassHosts?: string
+  autoRotate?: AutoRotateMode
+  autoRotateMinutes?: number
+  autoScanMinutes?: number
+  notifyOnFailover?: boolean
+  exitCheckTarget?: ExitCheckTarget
   onLog?: (message: string) => void
+  onNotify?: (title: string, body: string) => void
 }
 
 type PoolCache = {
@@ -53,6 +82,14 @@ type ProbeResult = {
   note: string
   seconds: number
   reply: string
+}
+
+type TabBridgeEntry = {
+  label: string
+  bridge: PoolBridge
+  url: string
+  pinnedKey: string
+  createdAt: number
 }
 
 function errorMessage(error: unknown): string {
@@ -72,6 +109,37 @@ function normalizeBridgePort(value: unknown): number {
   return Math.max(1024, Math.min(65535, port))
 }
 
+function normalizeAutoRotate(value: unknown): AutoRotateMode {
+  return value === 'turn' || value === 'interval' ? value : 'off'
+}
+
+function normalizeAutoRotateMinutes(value: unknown): number {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return 10
+  return Math.max(1, Math.min(1440, Math.trunc(parsed)))
+}
+
+function normalizeAutoScanMinutes(value: unknown): number {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return 15
+  return Math.max(0, Math.min(1440, Math.trunc(parsed)))
+}
+
+function normalizeExitTarget(input?: ExitCheckTarget): ExitCheckTarget {
+  const host =
+    typeof input?.host === 'string' && input.host.trim()
+      ? input.host.trim()
+      : DEFAULT_EXIT_CHECK_TARGET.host
+  const rawPort = Number(input?.port ?? DEFAULT_EXIT_CHECK_TARGET.port)
+  const port =
+    Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535
+      ? rawPort
+      : DEFAULT_EXIT_CHECK_TARGET.port
+  const checkPath =
+    typeof input?.path === 'string' && input.path.startsWith('/') ? input.path : '/'
+  return { host, port, path: checkPath }
+}
+
 function bridgeDefaults(port: number): BridgeView {
   return {
     listening: false,
@@ -83,7 +151,8 @@ function bridgeDefaults(port: number): BridgeView {
     totalTunnels: 0,
     lastProxyKey: null,
     lastTarget: null,
-    lastAt: null
+    lastAt: null,
+    recentTunnels: []
   }
 }
 
@@ -98,8 +167,16 @@ function bridgeView(state: BridgeState): BridgeView {
     totalTunnels: state.totalTunnels,
     lastProxyKey: state.lastProxyKey,
     lastTarget: state.lastTarget,
-    lastAt: state.lastAt
+    lastAt: state.lastAt,
+    recentTunnels: state.recentTunnels.map((entry) => ({
+      ...entry,
+      failedProxies: [...entry.failedProxies]
+    }))
   }
+}
+
+function targetText(host: string, port: number): string {
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
 }
 
 export class PoolService {
@@ -108,7 +185,16 @@ export class PoolService {
   private whenNoProxy: WhenNoProxy
   private probeCount: number
   private bridgePort: number
+  private bypassHosts: string
+  private bypassPatterns: string[]
+  private bypassMatcher: (host: string) => boolean
+  private autoRotateMode: AutoRotateMode
+  private autoRotateMinutes: number
+  private autoScanMinutes: number
+  private notifyOnFailover: boolean
+  private exitCheckTarget: ExitCheckTarget
   private readonly onLog?: (message: string) => void
+  private readonly onNotify?: (title: string, body: string) => void
   private cache: PoolCache | null = null
   private cursorValue: number | null = null
   private bridgeProxyKey: string | null = null
@@ -118,9 +204,37 @@ export class PoolService {
   private persistChain: Promise<void> = Promise.resolve()
   private bridge: PoolBridge | null = null
   private bridgeChain: Promise<void> = Promise.resolve()
+  private tabBridges: TabBridgeEntry[] = []
+  private tabCursorValue: number | null = null
   private emitTimer: ReturnType<typeof setTimeout> | null = null
   private lastEmitAt = 0
   private disposed = false
+  // Auto-rotate: per-turn (triggered by worker agent.status.changed) or interval.
+  private hadBridgeTraffic = false
+  private autoRotateLastAt: number | null = null
+  private autoRotateLastReason: string | null = null
+  private autoRotateNextAt: number | null = null
+  private autoRotateTimer: ReturnType<typeof setTimeout> | null = null
+  private autoTurnTimer: ReturnType<typeof setTimeout> | null = null
+  private autoRotating = false
+  // Background TCP scan.
+  private healthNextAt: number | null = null
+  private healthTimer: ReturnType<typeof setTimeout> | null = null
+  // Exit IP check result.
+  private exitCheckState: ExitCheckView = {
+    status: 'idle',
+    ip: null,
+    proxyKey: null,
+    latencyMs: null,
+    at: null,
+    error: null
+  }
+  private exitCheckInFlight: Promise<PoolSnapshot> | null = null
+  private lastNotifyAt = new Map<string, number>()
+  // File watching for proxies.txt / config.json / proxies.txt.off.
+  private watchers: fs.FSWatcher[] = []
+  private watchedDirsKey = ''
+  private watchTimer: ReturnType<typeof setTimeout> | null = null
 
   onChange: ((snapshot: PoolSnapshot) => void) | null = null
 
@@ -130,8 +244,21 @@ export class PoolService {
     this.whenNoProxy = options.whenNoProxy === 'direct' ? 'direct' : 'block'
     this.probeCount = this.normalizeCount(options.probeCount)
     this.bridgePort = normalizeBridgePort(options.bridgePort ?? 43128)
+    this.bypassHosts =
+      options.bypassHosts === undefined ? DEFAULT_BYPASS_HOSTS : String(options.bypassHosts)
+    this.bypassPatterns = parseBypassPatterns(this.bypassHosts)
+    this.bypassMatcher = createBypassMatcher(this.bypassPatterns)
+    this.autoRotateMode = normalizeAutoRotate(options.autoRotate)
+    this.autoRotateMinutes = normalizeAutoRotateMinutes(options.autoRotateMinutes)
+    this.autoScanMinutes = normalizeAutoScanMinutes(options.autoScanMinutes)
+    this.notifyOnFailover = options.notifyOnFailover !== false
+    this.exitCheckTarget = normalizeExitTarget(options.exitCheckTarget)
     this.onLog = options.onLog
+    this.onNotify = options.onNotify
     this.scheduleBridgeRestart()
+    this.restartAutoRotateTimer()
+    this.restartHealthTimer()
+    this.ensureWatchers()
   }
 
   private normalizeCount(value: unknown): number {
@@ -152,8 +279,10 @@ export class PoolService {
           port: this.bridgePort,
           pickProxy: (exclude) => this.pickBridgeProxy(exclude),
           directWhenEmpty: () => this.whenNoProxy === 'direct',
+          shouldBypass: (host) => this.bypassMatcher(host),
           onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
           onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
+          onTunnelEnd: () => this.handleTunnelEnd(),
           onLog: (message) => this.onLog?.(message)
         })
         this.bridge = bridge
@@ -171,10 +300,33 @@ export class PoolService {
       })
   }
 
+  private maybeNotify(id: string, title: string, body: string): void {
+    if (this.disposed || !this.notifyOnFailover || !this.onNotify) return
+    const now = Date.now()
+    const last = this.lastNotifyAt.get(id) ?? 0
+    if (now - last < 5000) return
+    this.lastNotifyAt.set(id, now)
+    if (this.lastNotifyAt.size > 100) {
+      for (const [key, at] of this.lastNotifyAt) {
+        if (now - at > 60000) this.lastNotifyAt.delete(key)
+      }
+    }
+    try {
+      this.onNotify(title.slice(0, 120), body.replace(/\s+/g, ' ').trim().slice(0, 400))
+    } catch {
+      // Notifications are best effort and never break traffic handling.
+    }
+  }
+
   private handleBridgeFailure(proxyKey: string, note: string): void {
     if (this.disposed) return
     // Let the next attempt pick a fresh proxy instead of retrying this one.
     if (this.bridgeProxyKey === proxyKey) this.bridgeProxyKey = null
+    this.maybeNotify(
+      `fail:${proxyKey}`,
+      'oc-quota proxy failed',
+      `${proxyKey} failed (${note}); marking it dead and failing over to the next ready proxy.`
+    )
     // Bridge connections are opaque TLS tunnels, so only connection-level
     // failures reach here; park the proxy on the short dead cooldown.
     void this.report(proxyKey, 'dead', note)
@@ -184,10 +336,13 @@ export class PoolService {
       })
   }
 
-  private handleBridgeAllocation(_allocation: BridgeAllocation): void {
-    // Connections reuse the bridge's current proxy, so an allocation usually
-    // leaves the cursor unchanged; emit a coalesced update for the tunnel
-    // counters and any failover pick that did move the cursor.
+  private handleBridgeAllocation(allocation: BridgeAllocation): void {
+    // Any proxied tunnel means a turn/interval has real traffic to rotate away from.
+    if (allocation.proxyKey !== null) this.hadBridgeTraffic = true
+    this.scheduleEmit()
+  }
+
+  private handleTunnelEnd(): void {
     this.scheduleEmit()
   }
 
@@ -211,8 +366,35 @@ export class PoolService {
   }
 
   private bridgeState(): BridgeView {
-    const state = this.bridge?.getState()
-    return state ? bridgeView(state) : bridgeDefaults(this.bridgePort)
+    const main = this.bridge?.getState() ?? null
+    const all: BridgeState[] = main ? [main] : []
+    for (const entry of this.tabBridges) all.push(entry.bridge.getState())
+    const base = main ? bridgeView(main) : bridgeDefaults(this.bridgePort)
+    let active = 0
+    let total = 0
+    const recent: TunnelView[] = []
+    for (const state of all) {
+      active += state.activeTunnels
+      total += state.totalTunnels
+      for (const entry of state.recentTunnels) {
+        recent.push({ ...entry, failedProxies: [...entry.failedProxies] })
+      }
+    }
+    recent.sort((left, right) => right.at - left.at)
+    const recentTunnels = recent.slice(0, 20)
+    const latestProxied = recentTunnels.find((entry) => entry.proxyKey !== null && !entry.direct)
+    const lastProxyKey = latestProxied ? latestProxied.proxyKey : base.lastProxyKey
+    const lastTarget = latestProxied ? latestProxied.target : base.lastTarget
+    const lastAt = latestProxied ? latestProxied.at : base.lastAt
+    return {
+      ...base,
+      activeTunnels: active,
+      totalTunnels: total,
+      lastProxyKey,
+      lastTarget,
+      lastAt,
+      recentTunnels
+    }
   }
 
   configure(options: {
@@ -221,6 +403,11 @@ export class PoolService {
     whenNoProxy?: WhenNoProxy
     probeCount?: number
     bridgePort?: number
+    bypassHosts?: string
+    autoRotate?: AutoRotateMode
+    autoRotateMinutes?: number
+    autoScanMinutes?: number
+    notifyOnFailover?: boolean
   }): PoolSnapshot {
     const nextDir = String(options.configDir ?? '').trim()
     const dirChanged = nextDir !== this.configDirInput
@@ -230,6 +417,39 @@ export class PoolService {
       this.whenNoProxy = options.whenNoProxy === 'direct' ? 'direct' : 'block'
     }
     if (options.probeCount !== undefined) this.probeCount = this.normalizeCount(options.probeCount)
+    if (options.bypassHosts !== undefined) {
+      this.bypassHosts = String(options.bypassHosts ?? '')
+      this.bypassPatterns = parseBypassPatterns(this.bypassHosts)
+      this.bypassMatcher = createBypassMatcher(this.bypassPatterns)
+    }
+    if (options.autoRotate !== undefined) {
+      const mode = normalizeAutoRotate(options.autoRotate)
+      if (mode !== this.autoRotateMode) {
+        this.autoRotateMode = mode
+        if (this.autoTurnTimer) {
+          clearTimeout(this.autoTurnTimer)
+          this.autoTurnTimer = null
+        }
+        this.restartAutoRotateTimer()
+      }
+    }
+    if (options.autoRotateMinutes !== undefined) {
+      const minutes = normalizeAutoRotateMinutes(options.autoRotateMinutes)
+      if (minutes !== this.autoRotateMinutes) {
+        this.autoRotateMinutes = minutes
+        this.restartAutoRotateTimer()
+      }
+    }
+    if (options.autoScanMinutes !== undefined) {
+      const minutes = normalizeAutoScanMinutes(options.autoScanMinutes)
+      if (minutes !== this.autoScanMinutes) {
+        this.autoScanMinutes = minutes
+        this.restartHealthTimer()
+      }
+    }
+    if (options.notifyOnFailover !== undefined) {
+      this.notifyOnFailover = options.notifyOnFailover !== false
+    }
     if (options.bridgePort !== undefined) {
       const nextPort = normalizeBridgePort(options.bridgePort)
       if (nextPort !== this.bridgePort) {
@@ -240,6 +460,9 @@ export class PoolService {
     if (dirChanged) {
       this.cursorValue = null
       this.bridgeProxyKey = null
+      this.tabCursorValue = null
+      this.closeTabBridges()
+      this.ensureWatchers(true)
     }
     this.refreshSync()
     return this.snapshot()
@@ -364,11 +587,26 @@ export class PoolService {
     return null
   }
 
+  private autoRotateView(): AutoRotateView {
+    return {
+      mode: this.autoRotateMode,
+      intervalMinutes: this.autoRotateMinutes,
+      lastAt: this.autoRotateLastAt,
+      nextAt: this.autoRotateNextAt,
+      lastReason: this.autoRotateLastReason
+    }
+  }
+
+  private healthCheckView(): HealthCheckView {
+    return { minutes: this.autoScanMinutes, nextAt: this.healthNextAt }
+  }
+
   snapshot(): PoolSnapshot {
     const cache = this.refreshSync()
     const now = Date.now()
     const summary = poolSummary(cache.state, cache.proxies, now)
 
+    const activeKeys = new Set(cache.proxies.map((proxy) => proxy.key))
     const proxies: ProxyView[] = cache.proxies.map((proxy) => {
       const entry = cache.state.entries[proxy.key]
       const cooling = isCooling(entry, now)
@@ -379,9 +617,23 @@ export class PoolService {
         cooling,
         until,
         cooldownMs: until !== null ? Math.max(0, until - now) : null,
-        note: entry?.note ?? ''
+        note: entry?.note ?? '',
+        disabled: false
       }
     })
+    const disabled = readProxyEntries(disabledProxyFile(cache.config))
+    for (const proxy of disabled) {
+      if (activeKeys.has(proxy.key)) continue
+      proxies.push({
+        key: proxy.key,
+        status: 'disabled',
+        cooling: false,
+        until: null,
+        cooldownMs: null,
+        note: '',
+        disabled: true
+      })
+    }
 
     return {
       configDir: cache.config.configDir,
@@ -396,7 +648,11 @@ export class PoolService {
       assignments: this.assignments.map((entry) => ({ ...entry })),
       busy: { ...this.busy },
       lastJob: this.lastJob ? { ...this.lastJob } : null,
-      bridge: this.bridgeState()
+      bridge: this.bridgeState(),
+      bypassHosts: [...this.bypassPatterns],
+      exitCheck: { ...this.exitCheckState },
+      autoRotate: this.autoRotateView(),
+      healthCheck: this.healthCheckView()
     }
   }
 
@@ -418,7 +674,9 @@ export class PoolService {
     await this.persistChain
     this.cursorValue = null
     this.bridgeProxyKey = null
+    this.tabCursorValue = null
     this.refreshSync()
+    this.ensureWatchers(true)
     return this.snapshot()
   }
 
@@ -455,11 +713,434 @@ export class PoolService {
       this.bridgeProxyKey = proxy.key
       await this.persistCursor()
       this.refreshSync()
-      // Force live tunnels to reconnect so the next request uses the new proxy.
+      // Force live main-bridge tunnels (Chat UI) to reconnect so the next
+      // request uses the new proxy. Per-tab terminal bridges keep their own
+      // dedicated proxy until a terminal tab fails over.
       this.bridge?.closeTunnels()
+      this.hadBridgeTraffic = false
+      this.autoRotateLastReason = `manual rotate → ${proxy.key}`
       return { rotatedTo: proxy.key, snapshot: this.snapshot() }
     }
     throw new Error('no proxy ready to rotate to (all cooling)')
+  }
+
+  // ---- Auto-rotate -------------------------------------------------------
+
+  /**
+   * Called by the worker when Orca reports an agent turn reached `done`.
+   * Only structured Chat UI sessions and terminals launched through our hook
+   * (recorded assignments) count as turns, so unrelated agents do not rotate
+   * the Chat UI bridge.
+   */
+  handleAgentStatus(event: {
+    state?: string
+    paneKey?: string
+    sessionId?: string | null
+    terminalId?: string
+  }): void {
+    if (this.disposed || this.autoRotateMode !== 'turn' || event.state !== 'done') return
+    const isChat = (event.paneKey ?? '').startsWith('structured-agent-session-')
+    const isTrackedTerminal = Boolean(
+      event.terminalId &&
+        this.assignments.some(
+          (assignment) =>
+            assignment.terminalId === event.terminalId &&
+            (assignment.agent === 'opencode' || assignment.agent === 'opencode2')
+        )
+    )
+    if (!isChat && !isTrackedTerminal) return
+    if (this.autoTurnTimer) return
+    this.autoTurnTimer = setTimeout(() => {
+      this.autoTurnTimer = null
+      void this.runAutoRotate('turn end')
+    }, AUTO_TURN_GRACE_MS)
+    this.autoTurnTimer.unref?.()
+  }
+
+  private restartAutoRotateTimer(): void {
+    if (this.autoRotateTimer) {
+      clearTimeout(this.autoRotateTimer)
+      this.autoRotateTimer = null
+    }
+    this.autoRotateNextAt = null
+    if (this.disposed || this.autoRotateMode !== 'interval') return
+    this.scheduleAutoRotateTick()
+  }
+
+  private scheduleAutoRotateTick(): void {
+    if (this.disposed || this.autoRotateMode !== 'interval') return
+    const ms = Math.max(1, this.autoRotateMinutes) * 60000
+    this.autoRotateNextAt = Date.now() + ms
+    this.autoRotateTimer = setTimeout(() => {
+      this.autoRotateTimer = null
+      this.autoRotateNextAt = null
+      void this.runAutoRotate('interval').finally(() => {
+        if (!this.disposed && this.autoRotateMode === 'interval' && !this.autoRotateTimer) {
+          this.scheduleAutoRotateTick()
+        }
+      })
+    }, ms)
+    this.autoRotateTimer.unref?.()
+  }
+
+  private async runAutoRotate(reason: string): Promise<void> {
+    if (this.disposed || this.autoRotating) return
+    if (!this.hadBridgeTraffic) {
+      this.autoRotateLastReason = `${reason}: no proxied traffic since last rotation`
+      this.scheduleEmit()
+      return
+    }
+    const cache = this.refreshSync()
+    const now = Date.now()
+    const ready = cache.proxies.filter(
+      (proxy) => !isCooling(cache.state.entries[proxy.key], now)
+    )
+    if (ready.length < 2) {
+      this.autoRotateLastReason = `${reason}: needs at least two ready proxies`
+      this.scheduleEmit()
+      return
+    }
+    this.autoRotating = true
+    try {
+      const before = this.peekNextKey(cache, now)
+      const { rotatedTo } = await this.rotate()
+      if (rotatedTo === before) {
+        this.autoRotateLastReason = `${reason}: next proxy unchanged`
+        this.scheduleEmit()
+      } else {
+        this.autoRotateLastAt = Date.now()
+        this.autoRotateLastReason = `${reason} → ${rotatedTo}`
+        this.onLog?.(`oc-quota: auto-rotated proxy (${reason}) to ${rotatedTo}`)
+        this.emitChange()
+      }
+    } catch (error) {
+      this.autoRotateLastReason = `${reason}: ${probeError(error)}`
+      this.onLog?.(`oc-quota: auto-rotate failed: ${probeError(error)}`)
+      this.scheduleEmit()
+    } finally {
+      this.autoRotating = false
+    }
+  }
+
+  // ---- Background TCP scan ------------------------------------------------
+
+  private restartHealthTimer(): void {
+    if (this.healthTimer) {
+      clearTimeout(this.healthTimer)
+      this.healthTimer = null
+    }
+    this.healthNextAt = null
+    if (this.disposed || this.autoScanMinutes <= 0) return
+    this.scheduleHealthTick()
+  }
+
+  private scheduleHealthTick(): void {
+    if (this.disposed || this.autoScanMinutes <= 0) return
+    const ms = this.autoScanMinutes * 60000
+    this.healthNextAt = Date.now() + ms
+    this.healthTimer = setTimeout(() => {
+      this.healthTimer = null
+      this.healthNextAt = null
+      if (this.disposed) return
+      if (!this.busy.probe && !this.busy.scan) {
+        const snap = this.startScan()
+        if (snap.busy.scan) this.emitChange()
+      }
+      if (!this.disposed && this.autoScanMinutes > 0) this.scheduleHealthTick()
+    }, ms)
+    this.healthTimer.unref?.()
+  }
+
+  // ---- Proxy list edits ---------------------------------------------------
+
+  addProxies(text: string): { snapshot: PoolSnapshot; result: AddProxiesAnswer } {
+    const config = loadConfig(this.configDirInput)
+    const result = addProxyLines(config, text)
+    if (result.added.length > 0) {
+      this.refreshSync()
+      this.ensureWatchers(true)
+      this.onLog?.(
+        `oc-quota: added ${result.added.length} prox${result.added.length === 1 ? 'y' : 'ies'} from the panel`
+      )
+      this.emitChange()
+    }
+    return { snapshot: this.snapshot(), result }
+  }
+
+  removeProxyByKey(key: string): PoolSnapshot {
+    const config = loadConfig(this.configDirInput)
+    const exists =
+      readProxyEntries(config.proxyFile).some((proxy) => proxy.key === key) ||
+      readProxyEntries(disabledProxyFile(config)).some((proxy) => proxy.key === key)
+    if (!exists) throw new Error(`proxy not found: ${key}`)
+    removeProxy(config, key)
+    this.afterProxyMutation(`removed ${key}`)
+    return this.snapshot()
+  }
+
+  setProxyEnabled(key: string, enabled: boolean): PoolSnapshot {
+    const config = loadConfig(this.configDirInput)
+    if (!setProxyDisabled(config, key, !enabled)) {
+      throw new Error(enabled ? `disabled proxy not found: ${key}` : `active proxy not found: ${key}`)
+    }
+    this.afterProxyMutation(`${enabled ? 'enabled' : 'disabled'} ${key}`)
+    return this.snapshot()
+  }
+
+  private afterProxyMutation(message: string): void {
+    this.refreshSync()
+    this.ensureWatchers(true)
+    this.onLog?.(`oc-quota: ${message}`)
+    this.emitChange()
+  }
+
+  // ---- File watcher -------------------------------------------------------
+
+  private ensureWatchers(force = false): void {
+    if (this.disposed) return
+    const config = loadConfig(this.configDirInput)
+    const files = [config.proxyFile, config.configPath, disabledProxyFile(config)]
+    const dirs: string[] = []
+    for (const file of files) {
+      const dir = path.dirname(file)
+      if (!dirs.includes(dir)) dirs.push(dir)
+    }
+    const key = dirs.join('|')
+    if (!force && key === this.watchedDirsKey) return
+    this.closeWatchers()
+    const names = new Set(files.map((file) => path.basename(file).toLowerCase()))
+    for (const dir of dirs) {
+      if (!fs.existsSync(dir)) continue
+      try {
+        const watcher = fs.watch(dir, { persistent: false }, (_event, filename) => {
+          if (this.disposed) return
+          if (filename) {
+            const name = String(filename).toLowerCase()
+            if (!names.has(name)) return
+          }
+          this.queueWatchReload()
+        })
+        watcher.on('error', () => undefined)
+        watcher.unref?.()
+        this.watchers.push(watcher)
+      } catch {
+        // Directory vanished or is unwatchable; panel Reload still works.
+      }
+    }
+    this.watchedDirsKey = key
+  }
+
+  private closeWatchers(): void {
+    for (const watcher of this.watchers) {
+      try {
+        watcher.close()
+      } catch {
+        // Already closed.
+      }
+    }
+    this.watchers = []
+    this.watchedDirsKey = ''
+  }
+
+  private queueWatchReload(): void {
+    if (this.watchTimer) clearTimeout(this.watchTimer)
+    this.watchTimer = setTimeout(() => {
+      this.watchTimer = null
+      if (this.disposed) return
+      this.refreshSync()
+      this.onLog?.('oc-quota: proxy files changed on disk; reloaded')
+      this.scheduleEmit()
+    }, 150)
+    this.watchTimer.unref?.()
+  }
+
+  // ---- Exit IP check ------------------------------------------------------
+
+  checkExit(): Promise<PoolSnapshot> {
+    if (this.exitCheckInFlight) return this.exitCheckInFlight
+    const bridge = this.bridgeState()
+    if (!bridge.listening) {
+      const reason = bridge.error ?? 'not listening'
+      this.exitCheckState = {
+        status: 'error',
+        ip: null,
+        proxyKey: null,
+        latencyMs: null,
+        at: Date.now(),
+        error: `local bridge is unavailable (${reason})`
+      }
+      this.emitChange()
+      return Promise.resolve(this.snapshot())
+    }
+    const startedAt = Date.now()
+    const target = this.exitCheckTarget
+    this.exitCheckState = {
+      status: 'checking',
+      ip: null,
+      proxyKey: null,
+      latencyMs: null,
+      at: null,
+      error: null
+    }
+    this.emitChange()
+    const task = (async (): Promise<PoolSnapshot> => {
+      try {
+        const result = await checkExitThroughBridge(bridge.url, target, 12000)
+        const wanted = targetText(target.host, target.port)
+        const match = this.bridgeState().recentTunnels.find(
+          (entry) => entry.target === wanted && entry.at >= startedAt
+        )
+        const proxyKey = match && !match.bypass && !match.direct ? match.proxyKey : null
+        this.exitCheckState = {
+          status: 'ok',
+          ip: result.ip,
+          proxyKey,
+          latencyMs: result.latencyMs,
+          at: Date.now(),
+          error: null
+        }
+        this.onLog?.(
+          `oc-quota: exit IP ${result.ip}${proxyKey ? ` via ${proxyKey}` : ' (direct)'} in ${result.latencyMs} ms`
+        )
+      } catch (error) {
+        this.exitCheckState = {
+          status: 'error',
+          ip: null,
+          proxyKey: null,
+          latencyMs: null,
+          at: Date.now(),
+          error: probeError(error)
+        }
+        this.onLog?.(`oc-quota: exit check failed: ${probeError(error)}`)
+      } finally {
+        this.exitCheckInFlight = null
+      }
+      this.emitChange()
+      return this.snapshot()
+    })()
+    this.exitCheckInFlight = task
+    return task
+  }
+
+  // ---- Per-terminal-tab dedicated bridges ---------------------------------
+
+  private closeTabBridges(): void {
+    const entries = this.tabBridges
+    this.tabBridges = []
+    for (const entry of entries) {
+      void entry.bridge.stop().catch(() => undefined)
+    }
+  }
+
+  private pruneTabBridges(): void {
+    while (this.tabBridges.length >= MAX_TAB_BRIDGES) {
+      const idleIndex = this.tabBridges.findIndex(
+        (entry) => entry.bridge.getState().activeTunnels === 0
+      )
+      if (idleIndex < 0) break
+      const [removed] = this.tabBridges.splice(idleIndex, 1)
+      void removed.bridge.stop().catch(() => undefined)
+    }
+  }
+
+  /**
+   * Open a private loopback bridge for one terminal launch, pinned to a dedicated
+   * ready proxy (round-robin over the pool, preferring a proxy not already pinned
+   * to another terminal tab). Chat UI keeps using the main bridge port because
+   * Orca stores its environment globally.
+   */
+  async openTabBridge(label = 'terminal'): Promise<{ url: string; proxyKey: string } | null> {
+    if (this.disposed) return null
+    const cache = this.refreshSync()
+    const count = cache.proxies.length
+    if (!count) return null
+    const now = Date.now()
+    let stickyIndex = -1
+    if (this.bridgeProxyKey) {
+      stickyIndex = cache.proxies.findIndex((proxy) => proxy.key === this.bridgeProxyKey)
+    }
+    const base =
+      this.tabCursorValue ??
+      (stickyIndex >= 0
+        ? stickyIndex + 1
+        : Math.trunc(this.cursorValue ?? 0))
+    const used = new Set(this.tabBridges.map((entry) => entry.pinnedKey))
+    let chosen: ProxyEntry | null = null
+    let chosenIndex = -1
+    let fallback: ProxyEntry | null = null
+    let fallbackIndex = -1
+    for (let offset = 0; offset < count; offset++) {
+      const index = (((base + offset) % count) + count) % count
+      const proxy = cache.proxies[index]
+      if (isCooling(cache.state.entries[proxy.key], now)) continue
+      if (!used.has(proxy.key)) {
+        chosen = proxy
+        chosenIndex = index
+        break
+      }
+      if (!fallback) {
+        fallback = proxy
+        fallbackIndex = index
+      }
+    }
+    if (!chosen) {
+      chosen = fallback
+      chosenIndex = fallbackIndex
+    }
+    if (!chosen || chosenIndex < 0) return null
+    this.tabCursorValue = (chosenIndex + 1) % count
+    let pinned = chosen
+
+    const bridge = new PoolBridge({
+      port: 0,
+      pickProxy: (exclude) => {
+        const current = this.refreshSync()
+        const total = current.proxies.length
+        if (!total) return { proxy: null, error: current.error ?? 'proxy list is empty' }
+        const time = Date.now()
+        if (!exclude?.has(pinned.key)) {
+          const found = current.proxies.find((proxy) => proxy.key === pinned.key)
+          if (found && !isCooling(current.state.entries[found.key], time)) {
+            return { proxy: found, error: null }
+          }
+        }
+        const start = ((Math.trunc(this.tabCursorValue ?? 0) % total) + total) % total
+        for (let offset = 0; offset < total; offset++) {
+          const index = (start + offset) % total
+          const candidate = current.proxies[index]
+          if (exclude?.has(candidate.key)) continue
+          if (isCooling(current.state.entries[candidate.key], time)) continue
+          this.tabCursorValue = (index + 1) % total
+          pinned = candidate
+          return { proxy: candidate, error: null }
+        }
+        return { proxy: null, error: 'no proxy ready (all cooling)' }
+      },
+      directWhenEmpty: () => this.whenNoProxy === 'direct',
+      shouldBypass: (host) => this.bypassMatcher(host),
+      onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
+      onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
+      onTunnelEnd: () => this.handleTunnelEnd(),
+      onLog: (message) => this.onLog?.(message)
+    })
+    const state = await bridge.start()
+    if (this.disposed || state.error || !state.listening) {
+      await bridge.stop().catch(() => undefined)
+      return null
+    }
+    this.pruneTabBridges()
+    this.tabBridges.push({
+      label,
+      bridge,
+      url: state.url,
+      pinnedKey: pinned.key,
+      createdAt: Date.now()
+    })
+    this.onLog?.(
+      `oc-quota: ${label} tab bridge ${state.url} pinned to ${pinned.key}`
+    )
+    this.scheduleEmit()
+    return { url: state.url, proxyKey: pinned.key }
   }
 
   async report(proxyKey: string, status: ReportStatus, note = ''): Promise<PoolSnapshot> {
@@ -769,6 +1450,24 @@ export class PoolService {
       clearTimeout(this.emitTimer)
       this.emitTimer = null
     }
+    if (this.autoRotateTimer) {
+      clearTimeout(this.autoRotateTimer)
+      this.autoRotateTimer = null
+    }
+    if (this.autoTurnTimer) {
+      clearTimeout(this.autoTurnTimer)
+      this.autoTurnTimer = null
+    }
+    if (this.healthTimer) {
+      clearTimeout(this.healthTimer)
+      this.healthTimer = null
+    }
+    if (this.watchTimer) {
+      clearTimeout(this.watchTimer)
+      this.watchTimer = null
+    }
+    this.closeWatchers()
+    this.closeTabBridges()
     const bridge = this.bridge
     this.bridge = null
     if (bridge) await bridge.stop().catch(() => undefined)

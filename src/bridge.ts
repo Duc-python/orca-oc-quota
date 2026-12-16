@@ -17,16 +17,6 @@ export type BridgeAllocation = {
   direct: boolean
 }
 
-export type BridgeOptions = {
-  port: number
-  host?: string
-  pickProxy: (exclude: ReadonlySet<string>) => { proxy: BridgeProxy | null; error: string | null }
-  directWhenEmpty: () => boolean
-  onProxyFailure: (proxyKey: string, note: string) => void
-  onAllocated: (allocation: BridgeAllocation) => void
-  onLog?: (message: string) => void
-}
-
 export type BridgeState = {
   listening: boolean
   host: string
@@ -38,6 +28,31 @@ export type BridgeState = {
   lastProxyKey: string | null
   lastTarget: string | null
   lastAt: number | null
+  recentTunnels: BridgeTunnel[]
+}
+
+export type BridgeTunnel = {
+  at: number
+  proxyKey: string | null
+  target: string
+  direct: boolean
+  bypass: boolean
+  attempts: number
+  failedOver: boolean
+  failedProxies: string[]
+  active: boolean
+}
+
+export type BridgeOptions = {
+  port: number
+  host?: string
+  pickProxy: (exclude: ReadonlySet<string>) => { proxy: BridgeProxy | null; error: string | null }
+  directWhenEmpty: () => boolean
+  shouldBypass?: (host: string) => boolean
+  onProxyFailure: (proxyKey: string, note: string) => void
+  onAllocated: (allocation: BridgeAllocation) => void
+  onTunnelEnd?: () => void
+  onLog?: (message: string) => void
 }
 
 type ActiveTunnel = {
@@ -45,6 +60,7 @@ type ActiveTunnel = {
   upstream: net.Socket
   target: string
   proxyKey: string
+  entry: BridgeTunnel
 }
 
 type ReadWaiter =
@@ -503,8 +519,10 @@ export class PoolBridge {
   private actualPort: number
   private readonly pickProxy: BridgeOptions['pickProxy']
   private readonly directWhenEmpty: BridgeOptions['directWhenEmpty']
+  private readonly shouldBypass?: BridgeOptions['shouldBypass']
   private readonly onProxyFailure: BridgeOptions['onProxyFailure']
   private readonly onAllocated: BridgeOptions['onAllocated']
+  private readonly onTunnelEnd: BridgeOptions['onTunnelEnd']
   private readonly onLog: BridgeOptions['onLog']
   private server: net.Server | null = null
   private cancelStart: (() => void) | null = null
@@ -518,8 +536,10 @@ export class PoolBridge {
     this.actualPort = options.port
     this.pickProxy = options.pickProxy
     this.directWhenEmpty = options.directWhenEmpty
+    this.shouldBypass = options.shouldBypass
     this.onProxyFailure = options.onProxyFailure
     this.onAllocated = options.onAllocated
+    this.onTunnelEnd = options.onTunnelEnd
     this.onLog = options.onLog
     this.state = this.freshState()
   }
@@ -536,14 +556,19 @@ export class PoolBridge {
       totalTunnels: 0,
       lastProxyKey: null,
       lastTarget: null,
-      lastAt: null
+      lastAt: null,
+      recentTunnels: []
     }
   }
 
   getState(): BridgeState {
     return {
       ...this.state,
-      activeTunnels: this.tunnels.size
+      activeTunnels: this.tunnels.size,
+      recentTunnels: this.state.recentTunnels.map((entry) => ({
+        ...entry,
+        failedProxies: [...entry.failedProxies]
+      }))
     }
   }
 
@@ -669,12 +694,15 @@ export class PoolBridge {
   }
 
   closeTunnels(): void {
-    for (const tunnel of this.tunnels) {
+    const active = [...this.tunnels]
+    this.tunnels.clear()
+    this.state.activeTunnels = 0
+    for (const tunnel of active) {
+      tunnel.entry.active = false
       if (!tunnel.client.destroyed) tunnel.client.destroy()
       if (!tunnel.upstream.destroyed) tunnel.upstream.destroy()
     }
-    this.tunnels.clear()
-    this.state.activeTunnels = 0
+    if (active.length > 0) this.onTunnelEnd?.()
   }
 
   private async handleClient(client: net.Socket): Promise<void> {
@@ -731,8 +759,48 @@ export class PoolBridge {
       return
     }
     const target = formatHostPort(request.targetHost, request.targetPort)
+
+    // Telemetry, package registries and LAN hosts go direct without touching the
+    // pool cursor; recent tunnels carry the bypass marker for the panel.
+    if (this.shouldBypass?.(request.targetHost)) {
+      let upstream: net.Socket
+      try {
+        upstream = await connectTcp(request.targetHost, request.targetPort, false)
+      } catch (error) {
+        const reason = shortError(error)
+        this.onLog?.(`oc-quota bridge: bypass connection to ${target} failed: ${reason}`)
+        sendProxyError(
+          client,
+          502,
+          'Bad Gateway',
+          `oc-quota bridge could not reach ${target} directly: ${reason}`
+        )
+        return
+      }
+      if (this.stopped || client.destroyed) {
+        if (!upstream.destroyed) upstream.destroy()
+        return
+      }
+      this.startTunnel({
+        client,
+        upstream,
+        target,
+        proxyKey: null,
+        direct: true,
+        bypass: true,
+        attempts: 1,
+        failedProxies: [],
+        request,
+        rest,
+        leftover: Buffer.alloc(0)
+      })
+      return
+    }
+
     const exclude = new Set<string>()
+    const failedProxies: string[] = []
     let lastError = 'no upstream proxy available'
+    let blockedByPool = false
 
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const picked = this.pickProxy(exclude)
@@ -743,6 +811,7 @@ export class PoolBridge {
           direct = true
         } else {
           lastError = picked.error ?? 'no ready proxy'
+          blockedByPool = true
           break
         }
       }
@@ -766,6 +835,7 @@ export class PoolBridge {
           leftover = opened.leftover
         } catch (error) {
           lastError = shortError(error)
+          failedProxies.push(chosen.key)
           this.onProxyFailure(chosen.key, `bridge: ${lastError}`)
           if (this.stopped) {
             sendProxyError(client, 503, 'Service Unavailable', 'bridge stopped')
@@ -782,63 +852,24 @@ export class PoolBridge {
         return
       }
 
-      const proxyKey = direct ? null : (proxy?.key ?? null)
-      const tunnel: ActiveTunnel = {
+      this.startTunnel({
         client,
         upstream,
         target,
-        proxyKey: proxyKey ?? 'direct'
-      }
-      this.tunnels.add(tunnel)
-      this.state.activeTunnels = this.tunnels.size
-      this.state.totalTunnels++
-      this.state.lastProxyKey = proxyKey
-      this.state.lastTarget = target
-      this.state.lastAt = Date.now()
-      this.onAllocated({
-        proxyKey,
-        target,
-        at: this.state.lastAt,
-        direct
+        proxyKey: direct ? null : (proxy?.key ?? null),
+        direct,
+        bypass: false,
+        attempts: attempt + 1,
+        failedProxies: [...failedProxies],
+        request,
+        rest,
+        leftover
       })
-      this.onLog?.(
-        direct
-          ? `oc-quota bridge: direct connection to ${target} (no proxy ready)`
-          : `oc-quota bridge: ${proxyKey} → ${target}`
-      )
-
-      let counted = false
-      const cleanup = (): void => {
-        if (counted) return
-        counted = true
-        this.tunnels.delete(tunnel)
-        this.state.activeTunnels = this.tunnels.size
-        if (!client.destroyed) client.destroy()
-        if (!upstream.destroyed) upstream.destroy()
-      }
-      client.once('error', cleanup)
-      client.once('close', cleanup)
-      upstream.once('error', cleanup)
-      upstream.once('close', cleanup)
-
-      upstream.setNoDelay(true)
-      if (request.connect) {
-        client.write('HTTP/1.1 200 Connection Established\r\nProxy-Agent: oc-quota-pool\r\n\r\n')
-        if (leftover.length) client.write(leftover)
-        if (rest.length) upstream.write(rest)
-      } else {
-        upstream.write(request.forwardHead)
-        if (rest.length) upstream.write(rest)
-        if (leftover.length) client.write(leftover)
-      }
-      client.pipe(upstream)
-      upstream.pipe(client)
-      client.resume()
       return
     }
 
     // No upstream could be reached (or the pool is empty in block mode).
-    const status = lastError.includes('no ') ? 503 : 502
+    const status = blockedByPool ? 503 : 502
     const reason = status === 503 ? 'Service Unavailable' : 'Bad Gateway'
     this.onLog?.(`oc-quota bridge: ${reason} for ${target}: ${lastError}`)
     sendProxyError(
@@ -849,5 +880,107 @@ export class PoolBridge {
         ? `oc-quota pool: ${lastError}`
         : `oc-quota bridge could not reach ${target}: ${lastError}`
     )
+  }
+
+  private startTunnel(input: {
+    client: net.Socket
+    upstream: net.Socket
+    target: string
+    proxyKey: string | null
+    direct: boolean
+    bypass: boolean
+    attempts: number
+    failedProxies: string[]
+    request: ParsedRequest
+    rest: Buffer
+    leftover: Buffer
+  }): void {
+    const {
+      client,
+      upstream,
+      target,
+      proxyKey,
+      direct,
+      bypass,
+      attempts,
+      failedProxies,
+      request,
+      rest,
+      leftover
+    } = input
+    const at = Date.now()
+    const entry: BridgeTunnel = {
+      at,
+      proxyKey,
+      target,
+      direct,
+      bypass,
+      attempts,
+      failedOver: failedProxies.length > 0,
+      failedProxies,
+      active: true
+    }
+    const tunnel: ActiveTunnel = {
+      client,
+      upstream,
+      target,
+      proxyKey: proxyKey ?? 'direct',
+      entry
+    }
+    this.tunnels.add(tunnel)
+    this.state.activeTunnels = this.tunnels.size
+    this.state.totalTunnels++
+    this.state.recentTunnels.unshift(entry)
+    if (this.state.recentTunnels.length > 20) this.state.recentTunnels.length = 20
+    if (!bypass) {
+      this.state.lastProxyKey = proxyKey
+      this.state.lastTarget = target
+      this.state.lastAt = at
+    }
+    this.onAllocated({
+      proxyKey,
+      target,
+      at,
+      direct
+    })
+    this.onLog?.(
+      bypass
+        ? `oc-quota bridge: direct (bypass) → ${target}`
+        : direct
+          ? `oc-quota bridge: direct connection to ${target} (no proxy ready)`
+          : `oc-quota bridge: ${proxyKey} → ${target}${
+              failedProxies.length ? ` (failover after ${failedProxies.join(', ')} failed)` : ''
+            }`
+    )
+
+    let counted = false
+    const cleanup = (): void => {
+      if (counted) return
+      counted = true
+      entry.active = false
+      this.tunnels.delete(tunnel)
+      this.state.activeTunnels = this.tunnels.size
+      if (!client.destroyed) client.destroy()
+      if (!upstream.destroyed) upstream.destroy()
+      this.onTunnelEnd?.()
+    }
+    client.once('error', cleanup)
+    client.once('close', cleanup)
+    upstream.once('error', cleanup)
+    upstream.once('close', cleanup)
+
+    upstream.setNoDelay(true)
+    if (request.connect) {
+      client.write('HTTP/1.1 200 Connection Established\r\nProxy-Agent: oc-quota-pool\r\n\r\n')
+      if (leftover.length) client.write(leftover)
+      if (rest.length) upstream.write(rest)
+    } else {
+      upstream.write(request.forwardHead)
+      if (rest.length) upstream.write(rest)
+      if (leftover.length) client.write(leftover)
+    }
+    client.pipe(upstream)
+    upstream.pipe(client)
+    client.resume()
   }
 }

@@ -12,9 +12,18 @@ import {
   set,
   Stack,
   Text,
+  Textarea,
   type PanelContext
 } from 'orca'
-import type { JobView, PoolSnapshot, ProxyView, ReportStatus } from './types'
+import type {
+  AutoRotateView,
+  ExitCheckView,
+  JobView,
+  PoolSnapshot,
+  ProxyView,
+  ReportStatus,
+  TunnelView
+} from './types'
 
 /** Last snapshot the worker reported; null until it answers. */
 const snapshot = atom<PoolSnapshot | null>(null)
@@ -24,6 +33,8 @@ const pending = atom<string | null>(null)
 const notice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; text: string } | null>(null)
 /** Feedback for the Environment line copy button. */
 const copyState = atom<{ tone: 'success' | 'danger'; text: string } | null>(null)
+/** Proxy lines typed into the Add proxies box (kept local until sent to the worker). */
+const draftProxies = atom('')
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -38,7 +49,13 @@ function formatDuration(ms: number): string {
   return rest > 0 ? `${hours}h ${rest}m` : `${hours}h`
 }
 
+function clock(at: number | null): string {
+  if (at === null) return '—'
+  return new Date(at).toLocaleTimeString()
+}
+
 function proxyDescription(proxy: ProxyView): string {
+  if (proxy.disabled) return 'disabled · excluded from the pool'
   const parts: string[] = []
   if (proxy.cooling && proxy.cooldownMs !== null) {
     parts.push(`${proxy.status} · ${formatDuration(proxy.cooldownMs)} left`)
@@ -55,6 +72,29 @@ function jobText(job: JobView): string {
   if (job.message) return job.message
   const label = job.kind === 'probe' ? 'Probe' : 'Scan'
   return `${label} running: ${job.done}/${job.total}`
+}
+
+function autoRotateLabel(view: AutoRotateView): string {
+  if (view.mode === 'turn') return 'After each turn'
+  if (view.mode === 'interval') return `Every ${view.intervalMinutes} min`
+  return 'Off'
+}
+
+function tunnelDescription(tunnel: TunnelView): string {
+  const route = tunnel.bypass ? 'direct (bypass)' : tunnel.direct ? 'direct' : (tunnel.proxyKey ?? 'proxy')
+  const failover = tunnel.failedOver ? ` · failover ×${tunnel.attempts}` : ''
+  return `${clock(tunnel.at)} · ${route} → ${tunnel.target}${failover}${tunnel.active ? ' · open' : ''}`
+}
+
+function exitCheckText(check: ExitCheckView): string | null {
+  if (check.status === 'checking') return 'Checking exit IP…'
+  if (check.status === 'ok' && check.ip) {
+    return `Exit IP ${check.ip}${check.proxyKey ? ` via ${check.proxyKey}` : ' (direct)'}${
+      check.latencyMs !== null ? ` · ${check.latencyMs} ms` : ''
+    }`
+  }
+  if (check.status === 'error') return `Exit check failed: ${check.error ?? 'unknown error'}`
+  return null
 }
 
 async function doAction(
@@ -81,6 +121,10 @@ function rotate(): void {
   void doAction('rotate', () => plugin.request('pool.rotate'), (snap) =>
     snap.nextProxyKey ? `Next proxy rotated to ${snap.nextProxyKey}` : 'No ready proxy to rotate to'
   )
+}
+
+function checkExit(): void {
+  void doAction('exit-check', () => plugin.request('pool.checkExit', {}), () => null)
 }
 
 async function copyBridgeEnv(text: string): Promise<void> {
@@ -149,6 +193,69 @@ function report(proxyKey: string, status: ReportStatus): void {
   )
 }
 
+async function addProxies(): Promise<void> {
+  if (read(pending)) return
+  const text = read(draftProxies)
+  if (!text.trim()) {
+    set(notice, { tone: 'warning', text: 'Paste one or more proxy lines first.' })
+    return
+  }
+  set(pending, 'add proxies')
+  set(notice, null)
+  try {
+    const answer = await plugin.request('pool.proxies.add', { text })
+    set(snapshot, answer.snapshot)
+    if (answer.added.length > 0) set(draftProxies, '')
+    const parts: string[] = [
+      answer.added.length > 0
+        ? `Added ${answer.added.length} prox${answer.added.length === 1 ? 'y' : 'ies'}`
+        : 'No proxies added'
+    ]
+    if (answer.skipped > 0) {
+      parts.push(`skipped ${answer.skipped} duplicate${answer.skipped === 1 ? '' : 's'}`)
+    }
+    if (answer.invalid.length > 0) {
+      parts.push(
+        `${answer.invalid.length} invalid line${answer.invalid.length === 1 ? '' : 's'} (line ${answer.invalid
+          .map((item) => item.line)
+          .join(', ')})`
+      )
+    }
+    set(notice, {
+      tone: answer.invalid.length > 0 && answer.added.length === 0 ? 'warning' : 'neutral',
+      text: parts.join(' · ')
+    })
+  } catch (error) {
+    set(notice, { tone: 'danger', text: errorText(error) })
+  } finally {
+    set(pending, null)
+  }
+}
+
+function disableProxy(key: string): void {
+  void doAction(
+    `disable:${key}`,
+    () => plugin.request('pool.proxies.disable', { key }),
+    () => `Disabled ${key} — excluded from the pool`
+  )
+}
+
+function enableProxy(key: string): void {
+  void doAction(
+    `enable:${key}`,
+    () => plugin.request('pool.proxies.enable', { key }),
+    () => `Enabled ${key}`
+  )
+}
+
+function removeProxy(key: string): void {
+  void doAction(
+    `remove:${key}`,
+    () => plugin.request('pool.proxies.remove', { key }),
+    () => `Removed ${key}`
+  )
+}
+
 /** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
@@ -204,6 +311,8 @@ export default function Panel() {
     `HTTP_PROXY=${snap.bridge.url}`,
     'NO_PROXY=localhost,127.0.0.1,::1'
   ].join(' ')
+  const exitLine = exitCheckText(snap.exitCheck)
+  const disabledCount = snap.proxies.filter((proxy) => proxy.disabled).length
 
   return (
     <Stack gap="md">
@@ -257,7 +366,7 @@ export default function Panel() {
             ) : null}
           </Row>
           <Text muted size="xs">
-            {`Open chats stick to one proxy until you rotate or it fails. Active tunnels: ${snap.bridge.activeTunnels} · total: ${snap.bridge.totalTunnels}${
+            {`Open Chat UI tabs share one sticky proxy until you rotate or it fails; each new terminal tab launched through the hook gets its own bridge and dedicated proxy. Active tunnels: ${snap.bridge.activeTunnels} · total: ${snap.bridge.totalTunnels}${
               snap.bridge.lastProxyKey
                 ? ` · last: ${snap.bridge.lastProxyKey} → ${snap.bridge.lastTarget ?? ''}`
                 : ''
@@ -265,6 +374,21 @@ export default function Panel() {
           </Text>
         </Stack>
       </Card>
+
+      <Stack gap="xs">
+        <Heading level={3}>Recent tunnels</Heading>
+        {snap.bridge.recentTunnels.length === 0 ? (
+          <Text muted size="sm">
+            No bridge traffic yet.
+          </Text>
+        ) : (
+          snap.bridge.recentTunnels.map((tunnel, index) => (
+            <Text key={`${tunnel.at}-${index}`} size="xs">
+              {tunnelDescription(tunnel)}
+            </Text>
+          ))
+        )}
+      </Stack>
 
       <Card title="Next proxy">
         <Stack gap="xs">
@@ -274,7 +398,7 @@ export default function Panel() {
               icon="refresh"
               disabled={working || snap.pool.ready === 0}
               onPress={rotate}
-              tooltip="Advance to the next ready proxy and reset active bridge tunnels so the next Chat UI or terminal request uses it"
+              tooltip="Advance to the next ready proxy and reset active chat bridge tunnels so the next Chat UI request uses it"
             >
               Rotate proxy
             </Button>
@@ -287,6 +411,15 @@ export default function Panel() {
             >
               Launch OpenCode through proxy
             </Button>
+            <Button
+              variant="outline"
+              icon="globe"
+              disabled={working || snap.exitCheck.status === 'checking'}
+              onPress={checkExit}
+              tooltip="Request the exit IP through the live local bridge to confirm which proxy Chat UI traffic is using"
+            >
+              Check exit IP
+            </Button>
           </Row>
           {busy ? (
             <Text muted size="xs">
@@ -298,6 +431,39 @@ export default function Panel() {
               {message.text}
             </Text>
           ) : null}
+          {exitLine ? (
+            <Text
+              size="sm"
+              tone={
+                snap.exitCheck.status === 'error'
+                  ? 'danger'
+                  : snap.exitCheck.status === 'ok'
+                    ? 'success'
+                    : undefined
+              }
+            >
+              {exitLine}
+            </Text>
+          ) : null}
+          <Text muted size="xs">
+            {`Auto-rotate: ${autoRotateLabel(snap.autoRotate)}${
+              snap.autoRotate.lastReason ? ` · last: ${snap.autoRotate.lastReason}` : ''
+            }${snap.autoRotate.nextAt !== null ? ` · next ${clock(snap.autoRotate.nextAt)}` : ''}`}
+          </Text>
+          <Text muted size="xs">
+            {`Direct bypass (no proxy): localhost/LAN${
+              snap.bypassHosts.length > 0 ? ` + ${snap.bypassHosts.join(', ')}` : ''
+            }`}
+          </Text>
+          <Text muted size="xs">
+            {`Background TCP scan: ${
+              snap.healthCheck.minutes > 0
+                ? `every ${snap.healthCheck.minutes} min${
+                    snap.healthCheck.nextAt !== null ? ` · next ${clock(snap.healthCheck.nextAt)}` : ''
+                  }`
+                : 'off'
+            }`}
+          </Text>
         </Stack>
       </Card>
 
@@ -306,6 +472,7 @@ export default function Panel() {
         <Badge tone="warning">{snap.pool.limited} limited</Badge>
         <Badge tone="danger">{snap.pool.dead} dead/cooling</Badge>
         <Badge>{snap.pool.total} total</Badge>
+        {disabledCount > 0 ? <Badge>{disabledCount} disabled</Badge> : null}
       </Row>
 
       <Row gap="xs" wrap>
@@ -351,43 +518,102 @@ export default function Panel() {
 
       <Stack gap="xs">
         <Heading level={3}>Proxies</Heading>
+        <Card
+          title="Add proxies"
+          description="Paste one proxy per line (host:port or scheme://username:password@host:port). Credentials stay in proxies.txt."
+        >
+          <Stack gap="xs">
+            <Textarea
+              label="Proxy lines"
+              value={read(draftProxies)}
+              placeholder="host:port or scheme://username:password@host:port"
+              rows={3}
+              onChange={(value) => set(draftProxies, value)}
+              onSubmit={() => void addProxies()}
+            />
+            <Row gap="xs" align="center" wrap>
+              <Button
+                size="xs"
+                variant="outline"
+                icon="add"
+                disabled={working}
+                onPress={() => void addProxies()}
+              >
+                Add proxies
+              </Button>
+              <Text muted size="xs">
+                Ctrl+Enter in the box also adds them.
+              </Text>
+            </Row>
+          </Stack>
+        </Card>
         {snap.proxies.length === 0 ? (
           <Text muted size="sm">
-            No proxies loaded. Add lines to proxies.txt or set the oc-quota config directory in
+            No proxies loaded. Add lines above, edit proxies.txt, or set the oc-quota config directory in
             Settings.
           </Text>
         ) : null}
         {snap.proxies.map((proxy) => (
           <Card key={proxy.key} title={proxy.key} description={proxyDescription(proxy)}>
             <Row gap="xs" wrap>
-              <Button
-                size="xs"
-                variant="ghost"
-                tone="warning"
-                disabled={busy !== null}
-                onPress={() => report(proxy.key, 'limited')}
-              >
-                Mark limited
-              </Button>
+              {proxy.disabled ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy !== null}
+                  onPress={() => enableProxy(proxy.key)}
+                >
+                  Enable
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={busy !== null}
+                    onPress={() => disableProxy(proxy.key)}
+                  >
+                    Disable
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    tone="warning"
+                    disabled={busy !== null}
+                    onPress={() => report(proxy.key, 'limited')}
+                  >
+                    Mark limited
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    tone="danger"
+                    disabled={busy !== null}
+                    onPress={() => report(proxy.key, 'dead')}
+                  >
+                    Mark dead
+                  </Button>
+                  {proxy.status !== 'new' || proxy.cooling ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={busy !== null}
+                      onPress={() => report(proxy.key, 'ok')}
+                    >
+                      Reset
+                    </Button>
+                  ) : null}
+                </>
+              )}
               <Button
                 size="xs"
                 variant="ghost"
                 tone="danger"
                 disabled={busy !== null}
-                onPress={() => report(proxy.key, 'dead')}
+                onPress={() => removeProxy(proxy.key)}
               >
-                Mark dead
+                Remove
               </Button>
-              {proxy.status !== 'new' || proxy.cooling ? (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy !== null}
-                  onPress={() => report(proxy.key, 'ok')}
-                >
-                  Reset
-                </Button>
-              ) : null}
             </Row>
           </Card>
         ))}

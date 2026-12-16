@@ -67,6 +67,59 @@ export async function startFakeHttpProxy(): Promise<FakeHttpProxy> {
   }
 }
 
+/** Minimal HTTP CONNECT proxy that relays every tunnel to a fixed local port, for tests. */
+export async function startRelayingHttpProxy(targetPort: number): Promise<FakeHttpProxy> {
+  const requests: FakeProxyRequest[] = []
+  const sockets = new Set<net.Socket>()
+  const server = net.createServer((socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.on('error', () => socket.destroy())
+    let pending = ''
+    let established = false
+    let upstream: net.Socket | null = null
+    socket.on('data', (chunk: Buffer) => {
+      if (established) {
+        upstream?.write(chunk)
+        return
+      }
+      pending += chunk.toString('latin1')
+      const index = pending.indexOf('\r\n\r\n')
+      if (index < 0) return
+      const head = pending.slice(0, index)
+      const first = head.split('\r\n')[0] ?? ''
+      const target = /^CONNECT\s+(\S+)/.exec(first)?.[1] ?? first
+      const rest = pending.slice(index + 4)
+      pending = ''
+      established = true
+      requests.push({ target, authorization: '', data: [] })
+      upstream = net.connect({ host: '127.0.0.1', port: targetPort }, () => {
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (rest) upstream?.write(Buffer.from(rest, 'latin1'))
+      })
+      upstream.on('data', (data) => socket.write(data))
+      upstream.on('error', () => socket.destroy())
+      upstream.on('close', () => socket.destroy())
+      socket.on('close', () => upstream?.destroy())
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  return {
+    port,
+    requests,
+    close: async () => {
+      for (const socket of sockets) socket.destroy()
+      sockets.clear()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  }
+}
+
 /** Minimal SOCKS5 proxy (no-auth or user/pass) that echoes tunnel bytes. */
 export async function startFakeSocks5Proxy(options: {
   username?: string

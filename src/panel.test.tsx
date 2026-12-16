@@ -13,16 +13,33 @@ function fixtureSnapshot(overrides: Partial<PoolSnapshot> = {}): PoolSnapshot {
     pool: { total: 3, ready: 2, limited: 1, dead: 0, earliestCooldownAt: 1_700_000_000_000 },
     nextProxyKey: '127.0.0.1:18081',
     proxies: [
-      { key: '127.0.0.1:18081', status: 'ok', cooling: false, until: null, cooldownMs: null, note: '' },
+      {
+        key: '127.0.0.1:18081',
+        status: 'ok',
+        cooling: false,
+        until: null,
+        cooldownMs: null,
+        note: '',
+        disabled: false
+      },
       {
         key: '127.0.0.1:18082',
         status: 'limited',
         cooling: true,
         until: 1_700_000_000_000,
         cooldownMs: 3_600_000,
-        note: 'free limit'
+        note: 'free limit',
+        disabled: false
       },
-      { key: '127.0.0.1:18083', status: 'new', cooling: false, until: null, cooldownMs: null, note: '' }
+      {
+        key: '127.0.0.1:18083',
+        status: 'new',
+        cooling: false,
+        until: null,
+        cooldownMs: null,
+        note: '',
+        disabled: false
+      }
     ],
     assignments: [
       {
@@ -46,8 +63,53 @@ function fixtureSnapshot(overrides: Partial<PoolSnapshot> = {}): PoolSnapshot {
       totalTunnels: 4,
       lastProxyKey: '127.0.0.1:18081',
       lastTarget: 'opencode.ai:443',
-      lastAt: 1_700_000_000_000
+      lastAt: 1_700_000_000_000,
+      recentTunnels: [
+        {
+          at: 1_700_000_000_000,
+          proxyKey: '127.0.0.1:18081',
+          target: 'opencode.ai:443',
+          direct: false,
+          bypass: false,
+          attempts: 1,
+          failedOver: false,
+          failedProxies: [],
+          active: false
+        },
+        {
+          at: 1_699_999_999_000,
+          proxyKey: '127.0.0.1:18081',
+          target: 'api.example.com:443',
+          direct: false,
+          bypass: false,
+          attempts: 2,
+          failedOver: true,
+          failedProxies: ['127.0.0.1:18083'],
+          active: false
+        },
+        {
+          at: 1_699_999_998_000,
+          proxyKey: null,
+          target: 'us.i.posthog.com:443',
+          direct: true,
+          bypass: true,
+          attempts: 1,
+          failedOver: false,
+          failedProxies: [],
+          active: false
+        }
+      ]
     },
+    bypassHosts: ['*.posthog.com', 'models.dev', 'registry.npmjs.org'],
+    exitCheck: { status: 'idle', ip: null, proxyKey: null, latencyMs: null, at: null, error: null },
+    autoRotate: {
+      mode: 'turn',
+      intervalMinutes: 10,
+      lastAt: null,
+      nextAt: null,
+      lastReason: 'turn end → 127.0.0.1:18082'
+    },
+    healthCheck: { minutes: 15, nextAt: 1_700_000_900_000 },
     ...overrides
   }
 }
@@ -85,7 +147,18 @@ test('panel shows the pool, Chat UI bridge, recent launch and English proxy cont
   assert.ok(view.find({ text: /Agents → expand the OpenCode row → Environment/ }))
   assert.ok(view.find({ text: /HTTPS_PROXY=http:\/\/127\.0\.0\.1:43128 HTTP_PROXY=/ }))
   assert.ok(view.find({ text: /Active tunnels: 1 · total: 4 · last: 127\.0\.0\.1:18081 → opencode\.ai:443/ }))
+  assert.ok(view.find({ text: /opencode\.ai:443/ }))
+  assert.ok(view.find({ text: /failover ×2/ }))
+  assert.ok(view.find({ text: /direct \(bypass\) → us\.i\.posthog\.com:443/ }))
+  assert.ok(view.find({ text: /Auto-rotate: After each turn · last: turn end → 127\.0\.0\.1:18082/ }))
+  assert.ok(view.find({ text: /Direct bypass \(no proxy\): localhost\/LAN \+ \*\.posthog\.com, models\.dev, registry\.npmjs\.org/ }))
+  assert.ok(view.find({ text: /Background TCP scan: every 15 min/ }))
+  assert.ok(view.find({ label: 'Proxy lines' }))
   assert.ok(view.find({ role: 'button', text: 'Copy Environment line' }))
+  assert.ok(view.find({ role: 'button', text: 'Check exit IP' }))
+  assert.ok(view.find({ role: 'button', text: 'Add proxies' }))
+  assert.ok(view.find({ role: 'button', text: 'Remove' }))
+  assert.ok(view.find({ role: 'button', text: 'Disable' }))
   await view.press({ text: 'Copy Environment line' })
   assert.ok(view.find({ text: /Copy failed — select the line and copy it manually/ }))
   assert.ok(view.find({ role: 'button', text: 'Rotate proxy' }))
@@ -196,6 +269,123 @@ test('Probe, Probe all and report buttons forward the expected inputs', async ()
   assert.deepEqual(calls[1].input, { count: 'all' })
   assert.deepEqual(calls[2].input, undefined)
   assert.deepEqual(calls[3].input, { proxyKey: '127.0.0.1:18081', status: 'limited' })
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('Check exit IP calls the worker and shows the exit IP result', async () => {
+  const start = fixtureSnapshot()
+  const checked = fixtureSnapshot({
+    exitCheck: {
+      status: 'ok',
+      ip: '203.0.113.5',
+      proxyKey: '127.0.0.1:18081',
+      latencyMs: 42,
+      at: 1_700_000_001_000,
+      error: null
+    }
+  })
+  const calls: { name: string; input: unknown }[] = []
+  const host = mockHost({
+    requests: {
+      'pool.status': start,
+      'pool.checkExit': (input) => {
+        calls.push({ name: 'pool.checkExit', input })
+        return checked
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.settled()
+  assert.equal(view.find({ text: /Exit IP/ }), null)
+  await view.press({ text: 'Check exit IP' })
+  assert.ok(view.find({ text: 'Exit IP 203.0.113.5 via 127.0.0.1:18081 · 42 ms' }))
+  assert.deepEqual(calls, [{ name: 'pool.checkExit', input: {} }])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('Add proxies, disable, enable and remove buttons forward the expected inputs', async () => {
+  const base = fixtureSnapshot()
+  const disabledProxy = {
+    key: '127.0.0.1:18084',
+    status: 'disabled',
+    cooling: false,
+    until: null,
+    cooldownMs: null,
+    note: '',
+    disabled: true
+  }
+  const withDisabled = fixtureSnapshot({ proxies: [...base.proxies, disabledProxy] })
+  const added = fixtureSnapshot({
+    pool: { ...base.pool, total: 4, ready: 3 },
+    nextProxyKey: '127.0.0.1:18085',
+    proxies: [
+      ...base.proxies,
+      {
+        key: '127.0.0.1:18085',
+        status: 'new',
+        cooling: false,
+        until: null,
+        cooldownMs: null,
+        note: '',
+        disabled: false
+      }
+    ]
+  })
+  const calls: { name: string; input: unknown }[] = []
+  const host = mockHost({
+    requests: {
+      'pool.status': base,
+      'pool.proxies.add': (input) => {
+        calls.push({ name: 'pool.proxies.add', input })
+        return { added: ['127.0.0.1:18085'], skipped: 0, invalid: [], snapshot: added }
+      },
+      'pool.proxies.disable': (input) => {
+        calls.push({ name: 'pool.proxies.disable', input })
+        return withDisabled
+      },
+      'pool.proxies.enable': (input) => {
+        calls.push({ name: 'pool.proxies.enable', input })
+        return base
+      },
+      'pool.proxies.remove': (input) => {
+        calls.push({ name: 'pool.proxies.remove', input })
+        return fixtureSnapshot({ proxies: base.proxies.slice(1) })
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.settled()
+
+  await view.type({ label: 'Proxy lines' }, '127.0.0.1:18085\nusername:password@127.0.0.1:18086')
+  await view.press({ role: 'button', text: 'Add proxies' })
+  assert.ok(view.find({ text: 'Added 1 proxy' }))
+  assert.ok(view.find({ text: '127.0.0.1:18085' }))
+  // The textarea is cleared after a successful add.
+  assert.equal(view.valueOf({ label: 'Proxy lines' }), '')
+
+  await view.press({ text: 'Disable' })
+  assert.ok(view.find({ text: 'Disabled 127.0.0.1:18081 — excluded from the pool' }))
+  assert.ok(view.find({ text: '1 disabled' }))
+  assert.ok(view.find({ role: 'button', text: 'Enable' }))
+
+  await view.press({ text: 'Enable' })
+  assert.ok(view.find({ text: 'Enabled 127.0.0.1:18084' }))
+  assert.equal(view.find({ role: 'button', text: 'Enable' }), null)
+
+  await view.press({ text: 'Remove' })
+  assert.ok(view.find({ text: 'Removed 127.0.0.1:18081' }))
+
+  assert.deepEqual(calls, [
+    {
+      name: 'pool.proxies.add',
+      input: { text: '127.0.0.1:18085\nusername:password@127.0.0.1:18086' }
+    },
+    { name: 'pool.proxies.disable', input: { key: '127.0.0.1:18081' } },
+    { name: 'pool.proxies.enable', input: { key: '127.0.0.1:18084' } },
+    { name: 'pool.proxies.remove', input: { key: '127.0.0.1:18081' } }
+  ])
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })

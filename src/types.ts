@@ -1,5 +1,6 @@
 export type WhenNoProxy = 'block' | 'direct'
 export type ReportStatus = 'ok' | 'limited' | 'dead'
+export type AutoRotateMode = 'off' | 'turn' | 'interval'
 
 export type PoolSummary = {
   total: number
@@ -16,6 +17,7 @@ export type ProxyView = {
   until: number | null
   cooldownMs: number | null
   note: string
+  disabled: boolean
 }
 
 export type AssignmentView = {
@@ -39,6 +41,18 @@ export type JobView = {
   message?: string
 }
 
+export type TunnelView = {
+  at: number
+  proxyKey: string | null
+  target: string
+  direct: boolean
+  bypass: boolean
+  attempts: number
+  failedOver: boolean
+  failedProxies: string[]
+  active: boolean
+}
+
 export type BridgeView = {
   listening: boolean
   host: string
@@ -50,6 +64,40 @@ export type BridgeView = {
   lastProxyKey: string | null
   lastTarget: string | null
   lastAt: number | null
+  recentTunnels: TunnelView[]
+}
+
+export type ExitCheckView = {
+  status: 'idle' | 'checking' | 'ok' | 'error'
+  ip: string | null
+  proxyKey: string | null
+  latencyMs: number | null
+  at: number | null
+  error: string | null
+}
+
+export type AutoRotateView = {
+  mode: AutoRotateMode
+  intervalMinutes: number
+  lastAt: number | null
+  nextAt: number | null
+  lastReason: string | null
+}
+
+export type HealthCheckView = {
+  minutes: number
+  nextAt: number | null
+}
+
+export type ProxyListIssue = {
+  line: number
+  reason: string
+}
+
+export type AddProxiesAnswer = {
+  added: string[]
+  skipped: number
+  invalid: ProxyListIssue[]
 }
 
 export type PoolSnapshot = {
@@ -66,4 +114,8 @@ export type PoolSnapshot = {
   busy: { probe: boolean; scan: boolean }
   lastJob: JobView | null
   bridge: BridgeView
+  bypassHosts: string[]
+  exitCheck: ExitCheckView
+  autoRotate: AutoRotateView
+  healthCheck: HealthCheckView
 }

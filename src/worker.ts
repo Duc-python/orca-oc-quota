@@ -2,7 +2,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { PoolService } from './pool-service'
 import { launchAgentChat } from './chat-launch'
 import { NO_PROXY } from './ocp/probe-utils'
-import type { PoolSnapshot, WhenNoProxy } from './types'
+import { DEFAULT_BYPASS_HOSTS } from './bypass'
+import type { AutoRotateMode, PoolSnapshot, WhenNoProxy } from './types'
 
 type PluginSettings = {
   configDir: string
@@ -10,6 +11,11 @@ type PluginSettings = {
   whenNoProxy: WhenNoProxy
   probeCount: number
   bridgePort: number
+  bypassHosts: string
+  autoRotate: AutoRotateMode
+  autoRotateMinutes: number
+  autoScanMinutes: number
+  notifyOnFailover: boolean
 }
 
 let activeService: PoolService | null = null
@@ -18,22 +24,44 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function clampInteger(value: unknown, fallback: number, min: number, max: number): number {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.max(min, Math.min(max, Math.trunc(parsed)))
+}
+
 async function readSettings(orca: OrcaWorkerApi): Promise<PluginSettings> {
   const raw = await orca.settings.get()
-  const probeCount = typeof raw.probeCount === 'number' && Number.isFinite(raw.probeCount)
-    ? Math.max(1, Math.min(1000, Math.trunc(raw.probeCount)))
-    : 10
+  const probeCount = clampInteger(raw.probeCount, 10, 1, 1000)
   const rawPort = typeof raw.bridgePort === 'number' && Number.isFinite(raw.bridgePort)
     ? Math.trunc(raw.bridgePort)
     : 43128
   const bridgePort = rawPort === 0 ? 0 : Math.max(1024, Math.min(65535, rawPort))
+  const autoRotate: AutoRotateMode =
+    raw.autoRotate === 'turn' || raw.autoRotate === 'interval' ? raw.autoRotate : 'off'
   return {
     configDir: typeof raw.configDir === 'string' ? raw.configDir.trim() : '',
     opencodePath: typeof raw.opencodePath === 'string' ? raw.opencodePath.trim() : '',
     whenNoProxy: raw.whenNoProxy === 'direct' ? 'direct' : 'block',
     probeCount,
-    bridgePort
+    bridgePort,
+    bypassHosts: typeof raw.bypassHosts === 'string' ? raw.bypassHosts : DEFAULT_BYPASS_HOSTS,
+    autoRotate,
+    autoRotateMinutes: clampInteger(raw.autoRotateMinutes, 10, 1, 1440),
+    autoScanMinutes: clampInteger(raw.autoScanMinutes, 15, 0, 1440),
+    notifyOnFailover: typeof raw.notifyOnFailover === 'boolean' ? raw.notifyOnFailover : true
   }
+}
+
+function exitCheckText(snap: PoolSnapshot): string {
+  const check = snap.exitCheck
+  if (check.status === 'ok' && check.ip) {
+    return `Exit IP: ${check.ip}${check.proxyKey ? ` via ${check.proxyKey}` : ' (direct)'}${
+      check.latencyMs !== null ? ` (${check.latencyMs} ms)` : ''
+    }`
+  }
+  if (check.status === 'error') return `Exit IP check failed: ${check.error ?? 'unknown error'}`
+  return check.status === 'checking' ? 'Checking exit IP…' : 'Exit IP has not been checked yet.'
 }
 
 export async function deactivate(): Promise<void> {
@@ -51,7 +79,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     whenNoProxy: settings.whenNoProxy,
     probeCount: settings.probeCount,
     bridgePort: settings.bridgePort,
-    onLog: (message) => orca.log(message)
+    bypassHosts: settings.bypassHosts,
+    autoRotate: settings.autoRotate,
+    autoRotateMinutes: settings.autoRotateMinutes,
+    autoScanMinutes: settings.autoScanMinutes,
+    notifyOnFailover: settings.notifyOnFailover,
+    onLog: (message) => orca.log(message),
+    onNotify: (title, body) => {
+      if (!settings.notifyOnFailover) return
+      if (!orca.host.has('notifications.show')) return
+      void orca.host.call('notifications.show', { title, body }).catch((error: unknown) => {
+        orca.log(`oc-quota: notification failed: ${errorMessage(error)}`)
+      })
+    }
   })
   activeService = service
 
@@ -71,6 +111,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       `oc-quota: ${ready} ready, ${limited} limited, ${dead} dead/cooling`,
       snap.nextProxyKey ? `next: ${snap.nextProxyKey}` : 'no proxy ready',
       snap.bridge.listening ? `bridge: ${snap.bridge.url}` : snap.bridge.error,
+      snap.autoRotate.mode === 'interval'
+        ? `auto-rotate: every ${snap.autoRotate.intervalMinutes}m`
+        : snap.autoRotate.mode === 'turn'
+          ? 'auto-rotate: after each turn'
+          : null,
       snap.busy.probe ? 'probing' : snap.busy.scan ? 'scanning' : null,
       snap.error ? snap.error : null
     ]
@@ -103,8 +148,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void updateStatusBar(snap)
   }
 
-  // ---- Hook: point fresh OpenCode terminal launches at the local bridge ----
-  orca.hooks.on('agent.launch.before', (event, next) => {
+  // ---- Auto-rotate trigger: agent turn finished (Chat UI and terminals) ----
+  orca.events.on('agent.status.changed', (event) => {
+    service.handleAgentStatus(event)
+  })
+
+  // ---- Hook: point fresh OpenCode terminal launches at a per-tab bridge ----
+  orca.hooks.on('agent.launch.before', async (event, next) => {
     if (event.agent !== 'opencode' && event.agent !== 'opencode2') return
 
     const availability = service.poolAvailability()
@@ -120,9 +170,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    const bridge = service.snapshot().bridge
-    if (!bridge.listening) {
-      const reason = bridge.error ?? 'bridge is not listening'
+    const mainBridge = service.snapshot().bridge
+    if (!mainBridge.listening) {
+      const reason = mainBridge.error ?? 'bridge is not listening'
       if (settings.whenNoProxy === 'direct') {
         orca.log(`oc-quota: ${reason}; launching ${event.agent} directly`)
         return next(event)
@@ -133,32 +183,36 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    // Each fresh terminal tab gets its own ephemeral bridge and dedicated proxy,
+    // so concurrent terminals do not rotate each other's traffic.
+    const label = event.terminalId ?? event.workspaceId ?? event.agent
+    const tab = await service.openTabBridge(label)
+    const bridgeUrl = tab?.url ?? mainBridge.url
+    const proxyKey = tab?.proxyKey ?? availability.nextProxyKey ?? 'next ready proxy'
+
     const env: Record<string, string> = {
       ...event.env,
-      HTTP_PROXY: bridge.url,
-      HTTPS_PROXY: bridge.url,
-      ALL_PROXY: bridge.url,
-      http_proxy: bridge.url,
-      https_proxy: bridge.url,
-      all_proxy: bridge.url,
+      HTTP_PROXY: bridgeUrl,
+      HTTPS_PROXY: bridgeUrl,
+      ALL_PROXY: bridgeUrl,
+      http_proxy: bridgeUrl,
+      https_proxy: bridgeUrl,
+      all_proxy: bridgeUrl,
       NO_PROXY,
       no_proxy: NO_PROXY
     }
 
-    // Connections from an open OpenCode chat stick to one ready proxy until
-    // Rotate proxy or a failure moves the bridge to the next ready proxy; the
-    // hook only records which proxy is queued for it.
     service.recordAssignment({
       terminalId: event.terminalId ?? null,
       workspaceId: event.workspaceId,
       workspaceKind: event.workspaceKind,
       agent: event.agent,
-      proxyKey: availability.nextProxyKey ?? 'next ready proxy',
+      proxyKey,
       at: Date.now(),
       surface: 'terminal'
     })
     orca.log(
-      `oc-quota: ${event.agent} launch via bridge ${bridge.url} (next proxy ${availability.nextProxyKey ?? 'auto'})`
+      `oc-quota: ${event.agent} launch via tab bridge ${bridgeUrl} (dedicated proxy ${proxyKey})`
     )
     queueMicrotask(() => service.emitChange())
     return next({ ...event, env })
@@ -171,7 +225,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       key !== 'opencodePath' &&
       key !== 'whenNoProxy' &&
       key !== 'probeCount' &&
-      key !== 'bridgePort'
+      key !== 'bridgePort' &&
+      key !== 'bypassHosts' &&
+      key !== 'autoRotate' &&
+      key !== 'autoRotateMinutes' &&
+      key !== 'autoScanMinutes' &&
+      key !== 'notifyOnFailover'
     ) {
       return
     }
@@ -183,7 +242,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           opencodePath: settings.opencodePath,
           whenNoProxy: settings.whenNoProxy,
           probeCount: settings.probeCount,
-          bridgePort: settings.bridgePort
+          bridgePort: settings.bridgePort,
+          bypassHosts: settings.bypassHosts,
+          autoRotate: settings.autoRotate,
+          autoRotateMinutes: settings.autoRotateMinutes,
+          autoScanMinutes: settings.autoScanMinutes,
+          notifyOnFailover: settings.notifyOnFailover
         })
         await publish(snap)
       } catch (error) {
@@ -265,6 +329,36 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { sessionId: launched.sessionId, handle: launched.handle, snapshot }
   })
 
+  orca.panels.handle('pool.proxies.add', async (input) => {
+    const answer = service.addProxies(input?.text ?? '')
+    await publish(answer.snapshot)
+    return { ...answer.result, snapshot: answer.snapshot }
+  })
+
+  orca.panels.handle('pool.proxies.remove', async (input) => {
+    const snap = service.removeProxyByKey(String(input?.key ?? ''))
+    await publish(snap)
+    return snap
+  })
+
+  orca.panels.handle('pool.proxies.disable', async (input) => {
+    const snap = service.setProxyEnabled(String(input?.key ?? ''), false)
+    await publish(snap)
+    return snap
+  })
+
+  orca.panels.handle('pool.proxies.enable', async (input) => {
+    const snap = service.setProxyEnabled(String(input?.key ?? ''), true)
+    await publish(snap)
+    return snap
+  })
+
+  orca.panels.handle('pool.checkExit', async () => {
+    const snap = await service.checkExit()
+    await publish(snap)
+    return snap
+  })
+
   // ---- Commands (palette + status bar click) ----
   orca.commands.register('ocpool.probe', async () => {
     try {
@@ -299,6 +393,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return `oc-quota pool reloaded: ${snap.pool.ready}/${snap.pool.total} ready`
     } catch (error) {
       return `oc-quota reload failed: ${errorMessage(error)}`
+    }
+  })
+
+  orca.commands.register('ocpool.check', async () => {
+    try {
+      const snap = await service.checkExit()
+      await publish(snap)
+      return exitCheckText(snap)
+    } catch (error) {
+      return `oc-quota exit check failed: ${errorMessage(error)}`
     }
   })
 

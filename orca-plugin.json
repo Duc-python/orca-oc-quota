@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "oc-quota-pool",
   "name": "oc-quota Pool",
-  "version": "0.2.0",
-  "description": "Run OpenCode through an oc-quota proxy pool via a local loopback bridge. Orca Chat UI and new terminals share the pool; the panel rotates the next proxy, launches OpenCode, probes reachability and reports proxy status.",
+  "version": "0.3.0",
+  "description": "Run OpenCode through an oc-quota proxy pool via local loopback bridges. Chat UI and terminals share the pool; auto-rotate per turn or interval, bypass telemetry direct, manage proxies, inspect tunnels, check the exit IP and get failover notifications.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -15,6 +15,11 @@
       {
         "event": "agent.launch.before",
         "onError": "deny"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
       }
     ],
     "commands": [
@@ -29,6 +34,10 @@
       {
         "id": "ocpool.reload",
         "title": "oc-quota: Reload pool"
+      },
+      {
+        "id": "ocpool.check",
+        "title": "oc-quota: Check exit IP"
       }
     ],
     "statusBarItems": [
@@ -91,6 +100,48 @@
         "default": 43128,
         "minimum": 1024,
         "maximum": 65535
+      },
+      {
+        "key": "bypassHosts",
+        "title": "Direct bypass hosts",
+        "description": "Comma-separated host patterns (wildcards * allowed) dialed directly instead of through the pool. Localhost and LAN/private addresses are always direct.",
+        "type": "string",
+        "default": "*.posthog.com,models.dev,registry.npmjs.org,*.sentry.io",
+        "maxLength": 2000
+      },
+      {
+        "key": "autoRotate",
+        "title": "Auto-rotate proxy",
+        "description": "Rotate the Chat UI bridge to the next ready proxy automatically: off, after each agent turn, or on an interval.",
+        "type": "string",
+        "enum": ["off", "turn", "interval"],
+        "enumLabels": ["Off", "After each turn", "Every N minutes"],
+        "default": "off"
+      },
+      {
+        "key": "autoRotateMinutes",
+        "title": "Auto-rotate interval (minutes)",
+        "description": "Used when Auto-rotate proxy is set to Every N minutes. Rotates only when proxied traffic happened since the last rotation.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 1440
+      },
+      {
+        "key": "autoScanMinutes",
+        "title": "Background TCP scan (minutes)",
+        "description": "Run the TCP reachability scan for every active proxy on this interval. Set 0 to turn the scheduled scan off.",
+        "type": "integer",
+        "default": 15,
+        "minimum": 0,
+        "maximum": 1440
+      },
+      {
+        "key": "notifyOnFailover",
+        "title": "Notify on proxy failover",
+        "description": "Show a desktop notification when the bridge marks a proxy dead and fails over to the next ready proxy.",
+        "type": "boolean",
+        "default": true
       }
     ]
   },
@@ -102,7 +153,13 @@
       "kind": "agent:launch"
     },
     {
+      "kind": "agent:read"
+    },
+    {
       "kind": "workspace:read"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }
