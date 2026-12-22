@@ -89,9 +89,13 @@ test('Environment manager auto-applies the bridge line and preserves every other
   assert.deepEqual(expected, {
     HTTPS_PROXY: 'http://127.0.0.1:43128',
     HTTP_PROXY: 'http://127.0.0.1:43128',
-    NO_PROXY: 'localhost,127.0.0.1,::1'
+    NO_PROXY:
+      'localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid'
   })
-  assert.equal(NO_PROXY_VALUE, 'localhost,127.0.0.1,::1')
+  assert.equal(
+    NO_PROXY_VALUE,
+    'localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid'
+  )
 
   const env = runtime.settings.agentDefaultEnv as Record<string, Record<string, unknown>>
   assert.equal(env.opencode.KEEP_ME, '1')
@@ -315,4 +319,84 @@ test('waits for the local bridge, reports its error and restores on stop', async
   assert.equal(stopped.changed, true)
   assert.equal(agentEnv(runtime, 'opencode').HTTP_PROXY, 'http://old-proxy:8080')
   assert.equal(storage.values.has('environmentBackup'), false)
+})
+
+test('Environment manager merges custom NO_PROXY entries and restores them on disable', async () => {
+  const runtime = new FakeRuntime({
+    agentDefaultEnv: {
+      opencode: { KEEP_ME: '1', NO_PROXY: 'my-api.internal.corp,localhost' },
+      opencode2: { no_proxy: 'lower.custom.example' }
+    }
+  })
+  const storage = new MemoryStorage()
+  const manager = new OrcaEnvironmentManager({ client: runtime, storage })
+  const on = {
+    useEnvironment: true,
+    bridgeUrl: 'http://127.0.0.1:43128',
+    bridgeReady: true,
+    bridgeError: null
+  }
+  assert.equal((await manager.sync(on)).status, 'applied')
+  const env = runtime.settings.agentDefaultEnv as Record<string, Record<string, unknown>>
+  assert.equal(env.opencode.NO_PROXY, `${NO_PROXY_VALUE},my-api.internal.corp`)
+  assert.equal(env.opencode.KEEP_ME, '1')
+  assert.equal(env.opencode2.NO_PROXY, `${NO_PROXY_VALUE},lower.custom.example`)
+  assert.equal(env.opencode2.no_proxy, 'lower.custom.example')
+
+  const writes = runtime.updates.length
+  assert.equal((await manager.sync(on)).status, 'applied')
+  assert.equal(runtime.updates.length, writes)
+
+  const off = await manager.sync({ ...on, useEnvironment: false })
+  assert.equal(off.status, 'disabled')
+  const after = runtime.settings.agentDefaultEnv as Record<string, Record<string, unknown>>
+  assert.equal(after.opencode.NO_PROXY, 'my-api.internal.corp,localhost')
+  assert.equal(after.opencode2.NO_PROXY, undefined)
+  assert.equal(after.opencode2.no_proxy, 'lower.custom.example')
+  assert.equal(storage.values.has('environmentBackup'), false)
+})
+
+test('Environment manager upgrades an older plugin NO_PROXY value without losing the original', async () => {
+  const oldNoProxy = 'localhost,127.0.0.1,::1'
+  const customNoProxy = 'legacy.corp.example,localhost'
+  const bridge = 'http://127.0.0.1:43128'
+  const runtime = new FakeRuntime({
+    agentDefaultEnv: {
+      opencode: {
+        HTTPS_PROXY: bridge,
+        HTTP_PROXY: bridge,
+        NO_PROXY: oldNoProxy
+      }
+    }
+  })
+  const storage = new MemoryStorage()
+  await storage.set('environmentBackup', {
+    version: 1,
+    entries: {
+      opencode: {
+        HTTPS_PROXY: { had: false, applied: bridge },
+        HTTP_PROXY: { had: false, applied: bridge },
+        NO_PROXY: { had: true, original: customNoProxy, applied: oldNoProxy }
+      }
+    }
+  })
+  const manager = new OrcaEnvironmentManager({ client: runtime, storage })
+  const on = {
+    useEnvironment: true,
+    bridgeUrl: bridge,
+    bridgeReady: true,
+    bridgeError: null
+  }
+  assert.equal((await manager.sync(on)).status, 'applied')
+  const env = runtime.settings.agentDefaultEnv as Record<string, Record<string, unknown>>
+  assert.equal(env.opencode.NO_PROXY, `${NO_PROXY_VALUE},legacy.corp.example`)
+  const backup = storage.values.get('environmentBackup') as {
+    entries: Record<string, Record<string, { original?: string; applied: string }>>
+  }
+  assert.equal(backup.entries.opencode.NO_PROXY.original, customNoProxy)
+
+  assert.equal((await manager.sync({ ...on, useEnvironment: false })).status, 'disabled')
+  const after = runtime.settings.agentDefaultEnv as Record<string, Record<string, unknown>>
+  assert.equal(after.opencode.NO_PROXY, customNoProxy)
+  assert.equal(after.opencode.HTTP_PROXY, undefined)
 })

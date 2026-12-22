@@ -1,3 +1,4 @@
+import { createServer as createHttpServer } from 'node:http'
 import net from 'node:net'
 import { assert, test } from 'orca/testing'
 import { PoolBridge, type BridgeAllocation, type BridgeProxy } from './bridge'
@@ -28,15 +29,22 @@ function bridgeFor(
     directWhenEmpty?: boolean
     onFailure?: (key: string, note: string) => void
     onAllocated?: (allocation: BridgeAllocation) => void
+    shouldBypass?: (host: string) => boolean
+    resolveHost?: (host: string) => Promise<string[]>
+    isBridgePort?: (port: number) => boolean
+    onLog?: (message: string) => void
   } = {}
 ): PoolBridge {
   return new PoolBridge({
     port: 0,
     pickProxy,
     directWhenEmpty: () => options.directWhenEmpty ?? false,
+    shouldBypass: options.shouldBypass,
+    resolveHost: options.resolveHost ?? (async () => []),
+    isBridgePort: options.isBridgePort,
     onProxyFailure: (key, note) => options.onFailure?.(key, note),
     onAllocated: (allocation) => options.onAllocated?.(allocation),
-    onLog: () => undefined
+    onLog: options.onLog ?? (() => undefined)
   })
 }
 
@@ -273,5 +281,307 @@ test('PoolBridge reports a bind error instead of throwing and can retry on anoth
     await retried.stop()
   } finally {
     await new Promise<void>((resolve) => busy.close(() => resolve()))
+  }
+})
+
+function readUntilClose(socket: net.Socket, timeoutMs = 2000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let data = ''
+    const timer = setTimeout(() => {
+      socket.destroy()
+      reject(new Error('timed out waiting for the response to close'))
+    }, timeoutMs)
+    socket.on('data', (chunk: Buffer) => {
+      data += chunk.toString('latin1')
+    })
+    socket.on('error', () => undefined)
+    socket.on('close', () => {
+      clearTimeout(timer)
+      resolve(data)
+    })
+  })
+}
+
+test('PoolBridge handles repeated plain HTTP requests without leaking absolute-form targets', async () => {
+  const seen: { url?: string; connection?: string }[] = []
+  const origin = createHttpServer((req, res) => {
+    seen.push({ url: req.url, connection: req.headers.connection })
+    res.writeHead(200, { 'Content-Type': 'text/plain' })
+    res.end(`ok:${req.url}`)
+  })
+  await new Promise<void>((resolve) => origin.listen(0, '127.0.0.1', () => resolve()))
+  const address = origin.address()
+  const originPort = typeof address === 'object' && address ? address.port : 0
+  const bridge = bridgeFor(() => ({ proxy: null, error: 'no proxy ready' }), {
+    shouldBypass: () => true
+  })
+  try {
+    const state = await bridge.start()
+    const request = async (path: string): Promise<string> => {
+      const client = net.connect({ host: '127.0.0.1', port: state.port })
+      const response = readUntilClose(client)
+      await new Promise<void>((resolve, reject) => {
+        client.once('connect', () => resolve())
+        client.once('error', reject)
+      })
+      client.write(
+        `GET http://127.0.0.1:${originPort}${path} HTTP/1.1\r\nHost: 127.0.0.1:${originPort}\r\nConnection: keep-alive\r\n\r\n`
+      )
+      return response
+    }
+    const first = await request('/one')
+    const second = await request('/two')
+    assert.match(first, /^HTTP\/1\.1 200 OK/)
+    assert.match(first, /ok:\/one/)
+    assert.match(first, /connection: close/i)
+    assert.match(second, /ok:\/two/)
+    assert.deepEqual(seen, [
+      { url: '/one', connection: 'close' },
+      { url: '/two', connection: 'close' }
+    ])
+  } finally {
+    await bridge.stop()
+    await new Promise<void>((resolve) => origin.close(() => resolve()))
+  }
+})
+
+test('PoolBridge keeps plain HTTP Upgrade connections piped raw', async () => {
+  const originSockets = new Set<net.Socket>()
+  const origin = net.createServer((socket) => {
+    originSockets.add(socket)
+    socket.on('close', () => originSockets.delete(socket))
+    socket.on('error', () => socket.destroy())
+    let upgraded = false
+    socket.on('data', (chunk: Buffer) => {
+      if (upgraded) {
+        socket.write(chunk)
+        return
+      }
+      const text = chunk.toString('latin1')
+      const split = text.indexOf('\r\n\r\n')
+      if (split < 0) return
+      const head = text.slice(0, split)
+      if (!/^upgrade:\s*websocket/im.test(head) || !/^connection:\s*upgrade/im.test(head)) {
+        socket.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        return
+      }
+      upgraded = true
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n')
+    })
+  })
+  await new Promise<void>((resolve) => origin.listen(0, '127.0.0.1', () => resolve()))
+  const address = origin.address()
+  const originPort = typeof address === 'object' && address ? address.port : 0
+  const bridge = bridgeFor(() => ({ proxy: null, error: 'no proxy ready' }), {
+    shouldBypass: () => true
+  })
+  try {
+    const state = await bridge.start()
+    const client = net.connect({ host: '127.0.0.1', port: state.port })
+    await new Promise<void>((resolve, reject) => {
+      client.once('connect', () => resolve())
+      client.once('error', reject)
+    })
+    let received = ''
+    client.on('data', (chunk: Buffer) => {
+      received += chunk.toString('latin1')
+    })
+    client.write(
+      `GET http://127.0.0.1:${originPort}/ws HTTP/1.1\r\nHost: 127.0.0.1:${originPort}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`
+    )
+    await waitFor(() => {
+      assert.match(received, /^HTTP\/1\.1 101 Switching Protocols/)
+    })
+    client.write('ping')
+    await waitFor(() => {
+      assert.match(received, /ping/)
+    })
+    client.destroy()
+  } finally {
+    await bridge.stop()
+    for (const socket of originSockets) socket.destroy()
+    await new Promise<void>((resolve) => origin.close(() => resolve()))
+  }
+})
+
+test('PoolBridge refuses to proxy loopback requests back into a bridge port instead of looping', async () => {
+  let ownPort = 0
+  const logs: string[] = []
+  const bridge = bridgeFor(() => ({ proxy: null, error: 'no ready proxy' }), {
+    directWhenEmpty: true,
+    shouldBypass: (host) => host === '127.0.0.1' || host === 'localhost',
+    isBridgePort: (port) => port === ownPort,
+    onLog: (message) => logs.push(message)
+  })
+  const state = await bridge.start()
+  ownPort = state.port
+  try {
+    for (const host of ['127.0.0.1', 'localhost']) {
+      const tunnel = await openBridgeTunnel(state.url, `${host}:${state.port}`)
+      assert.match(tunnel.status, /^HTTP\/1\.1 502 /)
+      const body = await tunnel.nextData().catch(() => '')
+      assert.match(body, /cannot proxy/)
+    }
+    // Neither request became a tunnel, and nothing recursed.
+    assert.equal(bridge.getState().totalTunnels, 0)
+    assert.equal(bridge.getState().activeTunnels, 0)
+    assert.ok(logs.some((line) => line.includes('cannot proxy')))
+  } finally {
+    await bridge.stop()
+  }
+})
+
+test('PoolBridge bypasses hostnames that resolve to loopback and blocks self-targets', async () => {
+  let originRequest = ''
+  const origin = net.createServer((socket) => {
+    socket.once('data', (chunk: Buffer) => {
+      originRequest = chunk.toString('latin1')
+      socket.end('HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nlocal-ok')
+    })
+    socket.on('error', () => socket.destroy())
+  })
+  await new Promise<void>((resolve) => origin.listen(0, '127.0.0.1', () => resolve()))
+  const address = origin.address()
+  const originPort = typeof address === 'object' && address ? address.port : 0
+  let ownPort = 0
+  let pickCalls = 0
+  const allocations: BridgeAllocation[] = []
+  const bridge = bridgeFor(
+    () => {
+      pickCalls++
+      return { proxy: null, error: 'no ready proxy' }
+    },
+    {
+      shouldBypass: () => false,
+      resolveHost: async (host) =>
+        host === 'my-local.testhost' ? ['127.0.0.1'] : ['93.184.216.34'],
+      isBridgePort: (port) => port === ownPort,
+      onAllocated: (allocation) => allocations.push(allocation)
+    }
+  )
+  try {
+    const state = await bridge.start()
+    ownPort = state.port
+    const client = net.connect({ host: '127.0.0.1', port: state.port })
+    const response = readUntilClose(client)
+    await new Promise<void>((resolve, reject) => {
+      client.once('connect', () => resolve())
+      client.once('error', reject)
+    })
+    client.write(
+      `GET http://my-local.testhost:${originPort}/x HTTP/1.1\r\nHost: my-local.testhost:${originPort}\r\nConnection: close\r\n\r\n`
+    )
+    assert.match(await response, /local-ok/)
+    assert.match(originRequest, /^GET \/x HTTP\/1\.1\r\n/)
+    assert.equal(pickCalls, 0)
+    assert.equal(allocations.length, 1)
+    assert.equal(allocations[0]?.direct, true)
+    assert.equal(allocations[0]?.proxyKey, null)
+    assert.equal(allocations[0]?.target, `my-local.testhost:${originPort}`)
+
+    const selfTunnel = await openBridgeTunnel(state.url, `my-local.testhost:${state.port}`)
+    assert.match(selfTunnel.status, /^HTTP\/1\.1 502 /)
+    assert.match(await selfTunnel.nextData().catch(() => ''), /cannot proxy/)
+    assert.equal(bridge.getState().totalTunnels, 1)
+    assert.equal(bridge.getState().lastProxyKey, null)
+  } finally {
+    await bridge.stop()
+    await new Promise<void>((resolve) => origin.close(() => resolve()))
+  }
+})
+
+test('PoolBridge catches route errors and answers 502 instead of crashing', async () => {
+  const logs: string[] = []
+  const bridge = bridgeFor(() => ({ proxy: null, error: null }), {
+    shouldBypass: () => {
+      throw new Error('boom')
+    },
+    onLog: (message) => logs.push(message)
+  })
+  try {
+    const state = await bridge.start()
+    const tunnel = await openBridgeTunnel(state.url, 'example.com:443')
+    assert.match(tunnel.status, /^HTTP\/1\.1 502 /)
+    assert.match(await tunnel.nextData().catch(() => ''), /internal error: boom/)
+    assert.equal(bridge.getState().activeTunnels, 0)
+    assert.ok(logs.some((line) => line.includes('request handling failed')))
+  } finally {
+    await bridge.stop()
+  }
+})
+
+test('PoolBridge rejects origin-form requests on the proxy port without looping', async () => {
+  let originHits = 0
+  const origin = createHttpServer((_req, res) => {
+    originHits++
+    res.writeHead(200)
+    res.end('should not be reached')
+  })
+  await new Promise<void>((resolve) => origin.listen(0, '127.0.0.1', () => resolve()))
+  const address = origin.address()
+  const originPort = typeof address === 'object' && address ? address.port : 0
+  let ownPort = 0
+  const bridge = bridgeFor(() => ({ proxy: null, error: 'no proxy ready' }), {
+    directWhenEmpty: true,
+    shouldBypass: () => true,
+    isBridgePort: (port) => port === ownPort
+  })
+  try {
+    const state = await bridge.start()
+    ownPort = state.port
+    const send = async (request: string): Promise<string> => {
+      const client = net.connect({ host: '127.0.0.1', port: state.port })
+      const response = readUntilClose(client)
+      await new Promise<void>((resolve, reject) => {
+        client.once('connect', () => resolve())
+        client.once('error', reject)
+      })
+      client.write(request)
+      return response
+    }
+    const toSelf = await send(
+      `GET / HTTP/1.1\r\nHost: 127.0.0.1:${state.port}\r\nConnection: close\r\n\r\n`
+    )
+    assert.match(toSelf, /^HTTP\/1\.1 400 Bad Request/)
+    assert.match(toSelf, /absolute http:\/\/ URL/)
+    const toOrigin = await send(
+      `GET /one HTTP/1.1\r\nHost: 127.0.0.1:${originPort}\r\nConnection: close\r\n\r\n`
+    )
+    assert.match(toOrigin, /^HTTP\/1\.1 400 Bad Request/)
+    assert.equal(originHits, 0)
+    assert.equal(bridge.getState().totalTunnels, 0)
+    assert.equal(bridge.getState().activeTunnels, 0)
+  } finally {
+    await bridge.stop()
+    await new Promise<void>((resolve) => origin.close(() => resolve()))
+  }
+})
+
+test('PoolBridge refuses plain HTTP absolute-form requests aimed at its own port', async () => {
+  let ownPort = 0
+  const bridge = bridgeFor(() => ({ proxy: null, error: 'no ready proxy' }), {
+    directWhenEmpty: true,
+    shouldBypass: (host) => host === '127.0.0.1' || host === 'localhost',
+    isBridgePort: (port) => port === ownPort
+  })
+  const state = await bridge.start()
+  ownPort = state.port
+  try {
+    const client = net.connect({ host: '127.0.0.1', port: state.port })
+    const response = readUntilClose(client)
+    await new Promise<void>((resolve, reject) => {
+      client.once('connect', () => resolve())
+      client.once('error', reject)
+    })
+    client.write(
+      `GET http://127.0.0.1:${state.port}/loop HTTP/1.1\r\nHost: 127.0.0.1:${state.port}\r\nConnection: close\r\n\r\n`
+    )
+    const text = await response
+    assert.match(text, /^HTTP\/1\.1 502 Bad Gateway/)
+    assert.match(text, /cannot proxy/)
+    assert.equal(bridge.getState().totalTunnels, 0)
+    assert.equal(bridge.getState().activeTunnels, 0)
+  } finally {
+    await bridge.stop()
   }
 })

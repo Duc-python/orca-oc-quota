@@ -4,6 +4,7 @@
 // outside the plugin are kept. Raw settings never leave this module.
 import type { EnvironmentView } from './types'
 import type { RuntimeSettingsClient } from './orca-runtime'
+import { NO_PROXY as NO_PROXY_VALUE, mergeNoProxy } from './ocp/probe-utils'
 
 export type EnvironmentStorage = {
   get(key: string): Promise<unknown>
@@ -32,7 +33,7 @@ export type OrcaEnvironmentManagerOptions = {
 }
 
 export const MANAGED_AGENTS = ['opencode', 'opencode2'] as const
-export const NO_PROXY_VALUE = 'localhost,127.0.0.1,::1'
+export { NO_PROXY_VALUE }
 const BACKUP_KEY = 'environmentBackup'
 
 type BackupEntry = {
@@ -55,11 +56,14 @@ function errorMessage(error: unknown): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, 300) || 'unknown error'
 }
 
-export function environmentEntries(bridgeUrl: string): Record<string, string> {
+export function environmentEntries(
+  bridgeUrl: string,
+  existingNoProxy?: string
+): Record<string, string> {
   return {
     HTTPS_PROXY: bridgeUrl,
     HTTP_PROXY: bridgeUrl,
-    NO_PROXY: NO_PROXY_VALUE
+    NO_PROXY: mergeNoProxy(NO_PROXY_VALUE, existingNoProxy)
   }
 }
 
@@ -182,7 +186,6 @@ export class OrcaEnvironmentManager {
   }
 
   private async applyBridgeUrl(input: EnvironmentSyncInput): Promise<EnvironmentView> {
-    const desired = environmentEntries(input.bridgeUrl)
     const settings = await this.client.get()
     const currentEnvMap: Record<string, unknown> = isRecord(settings.agentDefaultEnv)
       ? { ...settings.agentDefaultEnv }
@@ -200,6 +203,25 @@ export class OrcaEnvironmentManager {
         ? { ...backup.entries[agent] }
         : {}
       let agentChanged = false
+
+      // For NO_PROXY, merge the person's own entries (from before the plugin
+      // claimed the key, or edits they made while it was on) with the built-in
+      // local ranges instead of replacing them.
+      const currentNoProxy =
+        typeof agentEnv.NO_PROXY === 'string' ? (agentEnv.NO_PROXY as string) : undefined
+      const currentLowerNoProxy =
+        typeof agentEnv.no_proxy === 'string' ? (agentEnv.no_proxy as string) : undefined
+      const noProxyPrior = backupAgent.NO_PROXY
+      const userNoProxy =
+        noProxyPrior && currentNoProxy === noProxyPrior.applied
+          ? noProxyPrior.had
+            ? noProxyPrior.original
+            : undefined
+          : currentNoProxy
+      const desired = environmentEntries(
+        input.bridgeUrl,
+        mergeNoProxy(userNoProxy, currentLowerNoProxy)
+      )
 
       for (const [key, desiredValue] of Object.entries(desired)) {
         const current = Object.prototype.hasOwnProperty.call(agentEnv, key) && typeof agentEnv[key] === 'string'

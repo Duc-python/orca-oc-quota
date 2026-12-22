@@ -16,7 +16,7 @@ import {
 import { classify } from './classify'
 import { loadConfig, resolveConfigDir } from './config'
 import { withStateLock } from './lock'
-import { mapLimit, NO_PROXY, probeConfig, proxyEnv } from './probe-utils'
+import { mapLimit, mergeNoProxy, NO_PROXY, probeConfig, proxyEnv } from './probe-utils'
 
 test('parseProxyLine accepts oc-quota proxy formats and ignores comments', () => {
   assert.deepEqual(parseProxyLine('1.2.3.4:8080'), {
@@ -191,6 +191,13 @@ test('probe helpers keep localhost out of the proxy and mapLimit preserves order
   assert.equal(withProxy.http_proxy, 'http://127.0.0.1:9999')
   assert.equal(withProxy.NO_PROXY, NO_PROXY)
   assert.equal(withProxy.no_proxy, NO_PROXY)
+  const withCustomBypass = proxyEnv(
+    { url: 'http://127.0.0.1:9999' },
+    { PATH: '/bin', NO_PROXY: 'corp.example,localhost', no_proxy: 'lower.example' }
+  )
+  assert.equal(withCustomBypass.NO_PROXY, `${NO_PROXY},corp.example,lower.example`)
+  assert.equal(withCustomBypass.no_proxy, `${NO_PROXY},corp.example,lower.example`)
+  assert.equal(mergeNoProxy(NO_PROXY, 'corp.example, LOCALHOST ,,corp.example', 'corp.example'), `${NO_PROXY},corp.example`)
   const withoutProxy = proxyEnv(null, { PATH: '/bin', HTTPS_PROXY: 'old', all_proxy: 'old' })
   assert.equal(withoutProxy.HTTPS_PROXY, undefined)
   assert.equal(withoutProxy.all_proxy, undefined)

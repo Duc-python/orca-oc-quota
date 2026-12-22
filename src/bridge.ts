@@ -2,8 +2,10 @@
 // ready oc-quota upstream proxy. Chat UI (structured ACP) inherits Orca's
 // configured proxy environment, so pointing it at this bridge gives the Chat UI
 // the same pool and rotation as terminal launches.
+import { lookup } from 'node:dns/promises'
 import net from 'node:net'
 import tls from 'node:tls'
+import { isAlwaysDirect, isLoopbackHost } from './bypass'
 
 export type BridgeProxy = {
   key: string
@@ -49,6 +51,10 @@ export type BridgeOptions = {
   pickProxy: (exclude: ReadonlySet<string>) => { proxy: BridgeProxy | null; error: string | null }
   directWhenEmpty: () => boolean
   shouldBypass?: (host: string) => boolean
+  /** Overrides DNS resolution used to detect hostnames that point at local/private addresses. */
+  resolveHost?: (host: string) => Promise<string[]>
+  /** True for ports owned by any of this plugin's bridges (prevents self-proxy loops). */
+  isBridgePort?: (port: number) => boolean
   onProxyFailure: (proxyKey: string, note: string) => void
   onAllocated: (allocation: BridgeAllocation) => void
   onTunnelEnd?: () => void
@@ -70,6 +76,14 @@ type ReadWaiter =
 const HANDSHAKE_TIMEOUT_MS = 15000
 const HEADER_LIMIT = 65536
 const MAX_ATTEMPTS = 3
+const DNS_CACHE_TTL_MS = 30000
+const DNS_LOOKUP_TIMEOUT_MS = 500
+const DNS_CACHE_LIMIT = 256
+
+async function defaultResolveHost(host: string): Promise<string[]> {
+  const results = await lookup(host, { all: true, verbatim: true })
+  return results.map((entry) => entry.address)
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -83,6 +97,10 @@ function shortError(error: unknown): string {
 
 function stripBrackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+}
+
+function bareHost(host: string): string {
+  return stripBrackets(host).split('%')[0] ?? ''
 }
 
 function formatHostPort(host: string, port: number): string {
@@ -476,26 +494,49 @@ function parseRequestHead(head: string): ParsedRequest {
     return { method, targetHost: host, targetPort: port, forwardHead: head, connect: true }
   }
 
+  // This listener is an HTTP proxy, not an origin server: plain HTTP requests
+  // must carry an absolute URL (`GET http://host/path`). Origin-form requests
+  // (for example a tool pointed straight at the bridge port) used to be routed
+  // from their Host header, which turns a request for the bridge itself into a
+  // self-connection loop. Reject them explicitly.
+  if (!/^https?:\/\//i.test(rawTarget)) {
+    throw new Error('HTTP proxy requests must use an absolute http:// URL')
+  }
   let targetHost: string
   let targetPort: number
   let originPath: string
-  if (/^https?:\/\//i.test(rawTarget)) {
-    const url = new URL(rawTarget)
-    targetHost = stripBrackets(url.hostname)
-    targetPort = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
-    originPath = `${url.pathname}${url.search}`
-  } else {
-    const hostLine = headers.find((line) => /^host:/i.test(line))
-    if (!hostLine) throw new Error('plain HTTP proxy request without Host header')
-    const parsed = parseAuthority(hostLine.slice(hostLine.indexOf(':') + 1).trim(), 80)
-    targetHost = parsed.host
-    targetPort = parsed.port
-    originPath = rawTarget
+  let url: URL
+  try {
+    url = new URL(rawTarget)
+  } catch {
+    throw new Error('invalid HTTP proxy URL')
   }
+  targetHost = stripBrackets(url.hostname)
+  targetPort = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+  originPath = `${url.pathname}${url.search}`
   if (!targetHost || !Number.isInteger(targetPort) || targetPort <= 0 || targetPort > 65535) {
     throw new Error('invalid HTTP target')
   }
-  const filtered = headers.filter((line) => !/^proxy-(connection|authorization):/i.test(line))
+  const hasUpgradeHeader = headers.some((line) => /^upgrade:\s*\S/i.test(line))
+  const connectionUpgrade = headers.some((line) => {
+    if (!/^connection:/i.test(line)) return false
+    return line
+      .slice(line.indexOf(':') + 1)
+      .split(',')
+      .some((token) => token.trim().toLowerCase() === 'upgrade')
+  })
+  const upgrade = hasUpgradeHeader && connectionUpgrade
+  const filtered = headers.filter((line) => {
+    if (/^proxy-(connection|authorization):/i.test(line)) return false
+    if (!upgrade && /^(?:connection|keep-alive):/i.test(line)) return false
+    return true
+  })
+  // A proxy connection carries exactly one rewritten plain-HTTP request. Ask
+  // the origin to close after the response so a keep-alive client's next
+  // request reconnects and gets rewritten too (instead of leaking the next
+  // absolute-form proxy request straight to the origin). Upgrades (WebSocket)
+  // stay open and are piped raw after their handshake.
+  if (!upgrade) filtered.push('Connection: close')
   return {
     method,
     targetHost,
@@ -520,10 +561,13 @@ export class PoolBridge {
   private readonly pickProxy: BridgeOptions['pickProxy']
   private readonly directWhenEmpty: BridgeOptions['directWhenEmpty']
   private readonly shouldBypass?: BridgeOptions['shouldBypass']
+  private readonly resolveHost: NonNullable<BridgeOptions['resolveHost']>
+  private readonly isBridgePort?: BridgeOptions['isBridgePort']
   private readonly onProxyFailure: BridgeOptions['onProxyFailure']
   private readonly onAllocated: BridgeOptions['onAllocated']
   private readonly onTunnelEnd: BridgeOptions['onTunnelEnd']
   private readonly onLog: BridgeOptions['onLog']
+  private readonly resolvedHosts = new Map<string, { at: number; addresses: string[] }>()
   private server: net.Server | null = null
   private cancelStart: (() => void) | null = null
   private state: BridgeState
@@ -537,6 +581,8 @@ export class PoolBridge {
     this.pickProxy = options.pickProxy
     this.directWhenEmpty = options.directWhenEmpty
     this.shouldBypass = options.shouldBypass
+    this.resolveHost = options.resolveHost ?? defaultResolveHost
+    this.isBridgePort = options.isBridgePort
     this.onProxyFailure = options.onProxyFailure
     this.onAllocated = options.onAllocated
     this.onTunnelEnd = options.onTunnelEnd
@@ -578,7 +624,10 @@ export class PoolBridge {
     this.state = this.freshState()
     const port = this.configuredPort
     const server = net.createServer((socket) => {
-      void this.handleClient(socket)
+      void this.handleClient(socket).catch((error: unknown) => {
+        this.onLog?.(`oc-quota bridge: connection handler failed: ${shortError(error)}`)
+        if (!socket.destroyed) socket.destroy()
+      })
     })
     this.server = server
 
@@ -744,10 +793,63 @@ export class PoolBridge {
       const head = buffer.subarray(0, index).toString('latin1')
       const rest = buffer.subarray(index + 4)
       buffer = Buffer.alloc(0)
-      void this.route(client, head, rest)
+      void this.route(client, head, rest).catch((error: unknown) => {
+        this.onLog?.(`oc-quota bridge: request handling failed: ${shortError(error)}`)
+        if (!client.destroyed) {
+          try {
+            sendProxyError(
+              client,
+              502,
+              'Bad Gateway',
+              `oc-quota bridge internal error: ${shortError(error)}`
+            )
+          } catch {
+            client.destroy()
+          }
+        }
+      })
     }
     client.on('data', onData)
     client.on('close', () => clearTimeout(timer))
+  }
+
+  /** Resolves a hostname, caching results briefly; failures fall back to proxying. */
+  private async lookupHost(host: string): Promise<string[]> {
+    const key = host.toLowerCase()
+    const now = Date.now()
+    const cached = this.resolvedHosts.get(key)
+    if (cached && now - cached.at < DNS_CACHE_TTL_MS) return cached.addresses
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let addresses: string[]
+    try {
+      addresses = await Promise.race([
+        this.resolveHost(host),
+        new Promise<string[]>((resolve) => {
+          timer = setTimeout(() => resolve([]), DNS_LOOKUP_TIMEOUT_MS)
+          timer.unref?.()
+        })
+      ])
+    } catch {
+      addresses = []
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    const clean = addresses
+      .filter((address): address is string => typeof address === 'string' && address.trim().length > 0)
+      .map((address) => address.trim())
+    if (this.resolvedHosts.size >= DNS_CACHE_LIMIT) {
+      let oldestKey: string | null = null
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [candidate, entry] of this.resolvedHosts) {
+        if (entry.at < oldestAt) {
+          oldestAt = entry.at
+          oldestKey = candidate
+        }
+      }
+      if (oldestKey) this.resolvedHosts.delete(oldestKey)
+    }
+    this.resolvedHosts.set(key, { at: Date.now(), addresses: clean })
+    return clean
   }
 
   private async route(client: net.Socket, rawHead: string, rest: Buffer): Promise<void> {
@@ -760,12 +862,51 @@ export class PoolBridge {
     }
     const target = formatHostPort(request.targetHost, request.targetPort)
 
-    // Telemetry, package registries and LAN hosts go direct without touching the
-    // pool cursor; recent tunnels carry the bypass marker for internal accounting.
-    if (this.shouldBypass?.(request.targetHost)) {
+    // Telemetry, package registries, loopback/LAN hosts and hostnames that
+    // resolve to local/private addresses go direct without touching the pool
+    // cursor. Recent tunnels carry the bypass marker for internal accounting.
+    let bypass = this.shouldBypass?.(request.targetHost) ?? false
+    let dialHost = request.targetHost
+    let resolvedAddresses: string[] = []
+    const bridgePortTarget = this.isBridgePort?.(request.targetPort) ?? false
+    const needsLoopbackCheck =
+      bridgePortTarget && !isLoopbackHost(request.targetHost)
+    if (
+      (!bypass || needsLoopbackCheck) &&
+      !net.isIP(stripBrackets(request.targetHost))
+    ) {
+      resolvedAddresses = await this.lookupHost(request.targetHost)
+      if (
+        !bypass &&
+        resolvedAddresses.length > 0 &&
+        resolvedAddresses.every((address) => isAlwaysDirect(address))
+      ) {
+        bypass = true
+        const preferred =
+          resolvedAddresses.find((address) => net.isIP(bareHost(address)) === 4) ?? resolvedAddresses[0]
+        if (preferred) dialHost = preferred
+      }
+    }
+
+    // Refuse to proxy back into one of this plugin's own bridge ports on
+    // loopback: that would accept a connection on the same listener again and
+    // recurse forever ("boom") until the worker runs out of resources.
+    const loopbackTarget =
+      isLoopbackHost(request.targetHost) ||
+      (resolvedAddresses.length > 0
+        ? resolvedAddresses.some((address) => isLoopbackHost(address))
+        : bypass && dialHost !== request.targetHost && isLoopbackHost(dialHost))
+    if (loopbackTarget && bridgePortTarget) {
+      const detail = `oc-quota bridge cannot proxy ${target} through itself`
+      this.onLog?.(`oc-quota bridge: ${detail}`)
+      sendProxyError(client, 502, 'Bad Gateway', detail)
+      return
+    }
+
+    if (bypass) {
       let upstream: net.Socket
       try {
-        upstream = await connectTcp(request.targetHost, request.targetPort, false)
+        upstream = await connectTcp(dialHost, request.targetPort, false)
       } catch (error) {
         const reason = shortError(error)
         this.onLog?.(`oc-quota bridge: bypass connection to ${target} failed: ${reason}`)

@@ -350,7 +350,7 @@ export default function Panel() {
   const bridgeEnvText = [
     `HTTPS_PROXY=${snap.bridge.url}`,
     `HTTP_PROXY=${snap.bridge.url}`,
-    'NO_PROXY=localhost,127.0.0.1,::1'
+    'NO_PROXY=localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid'
   ].join(' ')
   const exitLine = exitCheckText(snap.exitCheck)
   const disabledCount = snap.proxies.filter((proxy) => proxy.disabled).length

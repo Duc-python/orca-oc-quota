@@ -122,7 +122,12 @@ test('hook injects the local bridge env and records the queued next proxy', asyn
     const mainBridgeUrl = snapWithBridge.bridge.url
     assert.match(mainBridgeUrl, /^http:\/\/127\.0\.0\.1:\d+$/)
 
-    const first = await worker.hooks.fire('agent.launch.before', launchEvent())
+    const first = await worker.hooks.fire(
+      'agent.launch.before',
+      launchEvent({
+        env: { KEEP_ME: '1', NO_PROXY: 'corp.example', no_proxy: 'lower.example' }
+      })
+    )
     assert.equal(first.kind, 'continue')
     if (first.kind !== 'continue') return
     const env1 = first.event.env
@@ -135,8 +140,10 @@ test('hook injects the local bridge env and records the queued next proxy', asyn
     assert.equal(env1.https_proxy, firstBridgeUrl)
     assert.equal(env1.http_proxy, firstBridgeUrl)
     assert.equal(env1.all_proxy, firstBridgeUrl)
-    assert.equal(env1.NO_PROXY, 'localhost,127.0.0.1,::1')
-    assert.equal(env1.no_proxy, 'localhost,127.0.0.1,::1')
+    const expandedNoProxy =
+      'localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid'
+    assert.equal(env1.NO_PROXY, `${expandedNoProxy},corp.example,lower.example`)
+    assert.equal(env1.no_proxy, `${expandedNoProxy},corp.example,lower.example`)
     assert.equal(env1.KEEP_ME, '1')
     assert.equal(env1.OPENCODE_CONFIG_DIR, undefined)
     assert.equal(env1.OPENCODE_DB, undefined)
@@ -1004,7 +1011,10 @@ test('worker auto-applies and restores the Orca Environment line through the loc
     const envMap = settings.agentDefaultEnv as Record<string, Record<string, unknown>>
     assert.equal(envMap.opencode.HTTPS_PROXY, applied.bridge.url)
     assert.equal(envMap.opencode.HTTP_PROXY, applied.bridge.url)
-    assert.equal(envMap.opencode.NO_PROXY, 'localhost,127.0.0.1,::1')
+    assert.equal(
+      envMap.opencode.NO_PROXY,
+      'localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid'
+    )
     assert.equal(envMap.opencode.KEEP_ME, '1')
     assert.equal(envMap.opencode2.HTTPS_PROXY, applied.bridge.url)
     assert.deepEqual(envMap.goose, { GOOSE_MODE: 'auto' })

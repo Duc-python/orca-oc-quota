@@ -1,7 +1,7 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { PoolService } from './pool-service'
 import { launchAgentChat } from './chat-launch'
-import { NO_PROXY } from './ocp/probe-utils'
+import { NO_PROXY, mergeNoProxy } from './ocp/probe-utils'
 import { DEFAULT_BYPASS_HOSTS } from './bypass'
 import { OrcaEnvironmentManager, type RestoreAnswer } from './orca-environment'
 import { createOrcaRuntimeSettingsClient } from './orca-runtime'
@@ -261,6 +261,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const bridgeUrl = tab?.url ?? mainBridge.url
     const proxyKey = tab?.proxyKey ?? availability.nextProxyKey ?? 'next ready proxy'
 
+    const noProxy = mergeNoProxy(NO_PROXY, event.env?.NO_PROXY, event.env?.no_proxy)
     const env: Record<string, string> = {
       ...event.env,
       HTTP_PROXY: bridgeUrl,
@@ -269,8 +270,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       http_proxy: bridgeUrl,
       https_proxy: bridgeUrl,
       all_proxy: bridgeUrl,
-      NO_PROXY,
-      no_proxy: NO_PROXY
+      NO_PROXY: noProxy,
+      no_proxy: noProxy
     }
 
     service.recordAssignment({

@@ -71,10 +71,12 @@ Orca runs structured **Chat UI** agents over ACP, outside the `agent.launch.befo
 **Chat UI bridge** card has one switch, **Use Environment line**:
 
 - **On (default):** the plugin automatically writes the Environment line
-  (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1`) into Orca's `agentDefaultEnv`
-  for `opencode` and `opencode2` through Orca's local runtime settings API, and routes fresh
-  OpenCode terminal launches through a tab bridge. It updates the line automatically when the
-  **Local bridge port** changes and re-applies after a plugin or Orca restart.
+  (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid`)
+  into Orca's `agentDefaultEnv` for `opencode` and `opencode2` through Orca's local runtime
+  settings API, and routes fresh OpenCode terminal launches through a tab bridge. Any custom
+  `NO_PROXY` entries already present are merged after the built-in list (and restored when the
+  switch is turned off). It updates the line automatically when the **Local bridge port** changes
+  and re-applies after a plugin or Orca restart.
 - **Off:** the plugin automatically removes the Environment line it wrote (restoring any previous
   values that were there before), leaves fresh OpenCode launches untouched, and does not touch
   Orca settings again while off. Turning it off does not remove keys the person added or edited
@@ -89,8 +91,10 @@ error and the copy-ready line can still be set manually:
 1. Open the **oc-quota Pool** panel and copy the line in the **Chat UI bridge** card. In Orca open
    **Settings → Agents**, expand the **OpenCode** row and paste the line into its **Environment**
    field (space-separated `NAME=VALUE` tokens), then press **Enter** (or leave the field) so Orca
-   saves it. The line sets `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (`localhost,127.0.0.1,::1`)
+   saves it. The line sets `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`
+   (`localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid`)
    for the OpenCode chat process — the trio OpenCode's `acp` server was verified to honor.
+   Append any extra local domains of your own to `NO_PROXY` after the built-in entries.
    Re-paste it if you change the **Local bridge port** setting while auto-setup is off.
 2. Or set Orca's global **HTTP proxy URL** (`httpProxyUrl`) to the bridge URL shown in the card
    (`http://127.0.0.1:43128` by default).
@@ -198,8 +202,15 @@ The worker listens on `127.0.0.1:<bridgePort>` and accepts only loopback clients
 
 - HTTP `CONNECT host:port` (used by HTTPS/WSS-style TLS tunnels — the bytes stay end-to-end
   encrypted between OpenCode and the destination);
-- plain HTTP proxying in absolute-form, forwarded to the origin as origin-form with
-  `Proxy-Connection` and `Proxy-Authorization` stripped.
+- plain HTTP proxying in absolute-form (`GET http://host/path HTTP/1.1`), forwarded to the origin
+  as origin-form with `Proxy-Connection` and `Proxy-Authorization` stripped. Each plain HTTP
+  request uses a fresh origin connection (`Connection: close` is sent unless the request is an
+  `Upgrade`), so keep-alive clients cannot leak a second absolute-form request to the first
+  origin. Origin-form requests sent directly to the proxy port are rejected with `400` instead of
+  being routed from their `Host` header.
+
+Requests that target the bridge's own loopback port (including a hostname that resolves to it)
+are refused with `502` instead of reconnecting into the same listener and recursing.
 
 For a **new client connection** the bridge first checks whether the target host should bypass the
 pool (see below). Otherwise it asks the pool which proxy to use. The first connection after
@@ -229,9 +240,14 @@ accounting; the panel shows only the live tunnel counters and last target, not a
 The bridge dials these targets **directly from the bridge process**, never through a proxy:
 
 - Always direct: `localhost`, `*.localhost`, `*.local`, `*.lan`, `*.internal`, `*.home.arpa`,
-  single-label host names without a dot, and loopback/private/link-local IP literals (IPv4
-  `127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `0/8`; IPv6 `::1`, `::`,
-  `fc00::/7`, `fe80::/10`, IPv4-mapped private addresses).
+  `*.localdomain`, `*.test`, `*.example`, `*.invalid`, single-label host names without a dot, and
+  loopback/private/link-local IP literals (IPv4 `127.0.0.0/8`, `10/8`, `172.16/12`,
+  `192.168/16`, `169.254/16`, `100.64/10`, `0/8`; IPv6 `::1`, `::`, `fc00::/7`, `fe80::/10`,
+  IPv4-mapped private addresses).
+- Any other hostname that DNS resolves **only** to local/private addresses (for example a custom
+  `/etc/hosts` or internal DNS name pointing at `127.0.0.1` or a LAN IP) is also dialed directly
+  using the resolved address. Resolution is cached for 30 seconds and bounded by a 500 ms timeout;
+  a lookup failure keeps the request on the proxy path.
 - Plus `bypassHosts` patterns (case-insensitive, split on commas or whitespace):
   - `*` and `?` wildcards match the whole host (`*.posthog.com` matches `us.i.posthog.com` but not
     bare `posthog.com`; use `posthog.com` or `*posthog.com` to include the apex);
@@ -262,8 +278,9 @@ in Active/Total tunnels, and are recorded internally as bypassed, but they are n
    idle one is stopped, while tabs with active tunnels keep running. If no tab bridge could start
    (for example no proxy is ready at that instant), the hook falls back to the main bridge URL.
 4. The hook injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, their lowercase forms and
-   `NO_PROXY` / `no_proxy` (`localhost,127.0.0.1,::1`) pointing at the **tab bridge URL** into the
-   terminal environment and records the assignment (terminal id, workspace, agent, dedicated
+   `NO_PROXY` / `no_proxy` (the same built-in local list as auto-setup, merged with any existing
+   `NO_PROXY` / `no_proxy` entries from the launch event) pointing at the **tab bridge URL** into
+   the terminal environment and records the assignment (terminal id, workspace, agent, dedicated
    proxy, up to 20 recent). It never sets `OPENCODE_CONFIG_DIR`, `OPENCODE_DB` or `ORCA_*`
    variables and leaves other agents untouched.
 5. The terminal's connections go through its tab bridge to its dedicated proxy. If that proxy
@@ -351,10 +368,10 @@ interval and next run time.
   tracked pane/terminal; terminal turns are only recognized when the event carries the recorded
   `terminalId`. Auto-rotate also stays idle when there has been no proxied bridge traffic since the
   last rotation or fewer than two ready proxies remain.
-- **Bypass is host-based** (CONNECT host or absolute-URL host). The bridge resolves and dials
-  bypassed hosts locally from the plugin worker; a host name that resolves to a private address is
-  still matched by name unless it is a literal, `.local`-style name, `localhost` or single-label.
-  Directly dialed hosts are not protected by a proxy.
+- **Bypass checks the target host and its DNS answers** (CONNECT host or absolute-URL host). The
+  bridge dials bypassed hosts locally from the plugin worker (using the resolved local/private
+  address when a hostname resolves only to such addresses). Directly dialed hosts are not
+  protected by a proxy. Requests to a bridge's own loopback port are blocked to prevent self-loops.
 - The bridge only relays TCP over HTTP proxy semantics. If Orca's OpenCode integration ever
   requires direct WebSocket connections from the main process or a non-proxy-aware client, those
   connections will not use the pool.
@@ -494,10 +511,12 @@ Source layout:
   (`settings.get` / `settings.update`) using the local pipe/socket advertised in
   `orca-runtime.json`; never logs the auth token.
 - `src/orca-environment.ts` — Environment line manager: applies the bridge line to
-  `agentDefaultEnv.opencode`/`opencode2`, backs up previous values in plugin storage, restores only
-  plugin-written keys, preserves unrelated keys and reports status/errors.
-- `src/bridge.ts` — `PoolBridge`: loopback HTTP proxy, bypass branch, CONNECT/plain
-  HTTP/HTTP(S)/SOCKS upstream dialing, failover, recent tunnel records, tunnel lifecycle.
+  `agentDefaultEnv.opencode`/`opencode2`, merges custom `NO_PROXY` entries, backs up previous
+  values in plugin storage, restores only plugin-written keys, preserves unrelated keys and
+  reports status/errors.
+- `src/bridge.ts` — `PoolBridge`: loopback HTTP proxy (CONNECT and absolute-form plain HTTP),
+  origin-form/self-loop rejection, DNS-aware local bypass, CONNECT/plain HTTP/HTTP(S)/SOCKS
+  upstream dialing, failover, recent tunnel records, tunnel lifecycle.
 - `src/pool-service.ts` — pool snapshot, synchronous sticky pick, per-tab bridges, cursor
   persistence, rotate, auto-rotate timers, background TCP scan timer, exit IP check, proxy file
   edits/watch, report, probe runner, lifecycle and cleanup.

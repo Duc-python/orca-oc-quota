@@ -25,6 +25,22 @@ function normalizeHost(raw: string): string {
   return host.replace(/\.+$/, '')
 }
 
+function bareAddress(host: string): string {
+  return normalizeHost(host).split('%')[0] ?? ''
+}
+
+function mappedIpv4(address: string): string | null {
+  if (!address.startsWith('::ffff:')) return null
+  const tail = address.slice('::ffff:'.length)
+  if (net.isIPv4(tail)) return tail
+  const parts = tail.split(':')
+  if (parts.length !== 2) return null
+  if (!/^[0-9a-f]{1,4}$/.test(parts[0]) || !/^[0-9a-f]{1,4}$/.test(parts[1])) return null
+  const high = Number.parseInt(parts[0], 16)
+  const low = Number.parseInt(parts[1], 16)
+  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`
+}
+
 function isPrivateIpv4(host: string): boolean {
   const parts = host.split('.')
   if (parts.length !== 4) return false
@@ -32,6 +48,7 @@ function isPrivateIpv4(host: string): boolean {
   if (octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255)) return false
   const [a, b] = octets
   if (a === 127 || a === 10 || a === 0) return true
+  if (a === 100 && b >= 64 && b <= 127) return true // RFC 6598 CGNAT / Tailscale
   if (a === 172 && b >= 16 && b <= 31) return true
   if (a === 192 && b === 168) return true
   if (a === 169 && b === 254) return true
@@ -39,11 +56,32 @@ function isPrivateIpv4(host: string): boolean {
 }
 
 function isPrivateIpv6(host: string): boolean {
-  if (host === '::1' || host === '::') return true
-  if (host.startsWith('::ffff:')) return isPrivateIpv4(host.slice('::ffff:'.length))
-  const first = host.split(':')[0] ?? ''
+  const address = bareAddress(host)
+  if (address === '::1' || address === '::') return true
+  const mapped = mappedIpv4(address)
+  if (mapped) return isPrivateIpv4(mapped)
+  const first = address.split(':')[0] ?? ''
   if (/^fe[89ab][0-9a-f]$/.test(first)) return true // fe80::/10 link-local
   if (/^f[cd][0-9a-f]{0,2}$/.test(first)) return true // fc00::/7 unique local
+  return false
+}
+
+/** True for loopback/unspecified addresses and `localhost` names. */
+export function isLoopbackHost(host: string): boolean {
+  const normalized = normalizeHost(host)
+  if (!normalized) return false
+  if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true
+  const address = bareAddress(normalized)
+  const family = net.isIP(address)
+  if (family === 4) {
+    const first = Number(address.split('.')[0])
+    return first === 127 || first === 0
+  }
+  if (family === 6) {
+    if (address === '::1' || address === '::') return true
+    const mapped = mappedIpv4(address)
+    if (mapped) return isLoopbackHost(mapped)
+  }
   return false
 }
 
@@ -51,11 +89,22 @@ export function isAlwaysDirect(host: string): boolean {
   const normalized = normalizeHost(host)
   if (!normalized) return false
   if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true
-  if (normalized.endsWith('.local') || normalized.endsWith('.lan') || normalized.endsWith('.internal')) return true
-  if (normalized.endsWith('.home.arpa')) return true
-  const family = net.isIP(normalized)
-  if (family === 4) return isPrivateIpv4(normalized)
-  if (family === 6) return isPrivateIpv6(normalized)
+  if (
+    normalized.endsWith('.local') ||
+    normalized.endsWith('.lan') ||
+    normalized.endsWith('.internal') ||
+    normalized.endsWith('.home.arpa') ||
+    normalized.endsWith('.localdomain') ||
+    normalized.endsWith('.test') ||
+    normalized.endsWith('.example') ||
+    normalized.endsWith('.invalid')
+  ) {
+    return true
+  }
+  const address = bareAddress(normalized)
+  const family = net.isIP(address)
+  if (family === 4) return isPrivateIpv4(address)
+  if (family === 6) return isPrivateIpv6(address)
   // Single-label host names resolve on the local network, not the public DNS.
   return !normalized.includes('.')
 }

@@ -66,6 +66,8 @@ export type PoolServiceOptions = {
   notifyOnFailover?: boolean
   useEnvironment?: boolean
   exitCheckTarget?: ExitCheckTarget
+  /** Test hook for local-hostname bypass detection; defaults to DNS lookup. */
+  resolveHost?: (host: string) => Promise<string[]>
   onLog?: (message: string) => void
   onNotify?: (title: string, body: string) => void
 }
@@ -194,6 +196,7 @@ export class PoolService {
   private autoRotateMinutes: number
   private autoScanMinutes: number
   private notifyOnFailover: boolean
+  private readonly resolveHost?: (host: string) => Promise<string[]>
   private exitCheckTarget: ExitCheckTarget
   private readonly onLog?: (message: string) => void
   private readonly onNotify?: (title: string, body: string) => void
@@ -255,6 +258,7 @@ export class PoolService {
     this.autoRotateMinutes = normalizeAutoRotateMinutes(options.autoRotateMinutes)
     this.autoScanMinutes = normalizeAutoScanMinutes(options.autoScanMinutes)
     this.notifyOnFailover = options.notifyOnFailover !== false
+    this.resolveHost = options.resolveHost
     const useEnvironment = options.useEnvironment !== false
     this.environmentView = {
       useEnvironment,
@@ -291,6 +295,8 @@ export class PoolService {
           pickProxy: (exclude) => this.pickBridgeProxy(exclude),
           directWhenEmpty: () => this.whenNoProxy === 'direct',
           shouldBypass: (host) => this.bypassMatcher(host),
+          resolveHost: this.resolveHost,
+          isBridgePort: (port) => this.isBridgePort(port),
           onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
           onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
           onTunnelEnd: () => this.handleTunnelEnd(),
@@ -351,6 +357,16 @@ export class PoolService {
     // Any proxied tunnel means a turn/interval has real traffic to rotate away from.
     if (allocation.proxyKey !== null) this.hadBridgeTraffic = true
     this.scheduleEmit()
+  }
+
+  /** True when a loopback target port belongs to the main or a per-tab bridge. */
+  private isBridgePort(port: number): boolean {
+    const main = this.bridge?.getState()
+    if (main && main.port === port) return true
+    for (const entry of this.tabBridges) {
+      if (entry.bridge.getState().port === port) return true
+    }
+    return false
   }
 
   private handleTunnelEnd(): void {
@@ -1148,6 +1164,8 @@ export class PoolService {
       },
       directWhenEmpty: () => this.whenNoProxy === 'direct',
       shouldBypass: (host) => this.bypassMatcher(host),
+      resolveHost: this.resolveHost,
+      isBridgePort: (port) => this.isBridgePort(port),
       onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
       onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
       onTunnelEnd: () => this.handleTunnelEnd(),

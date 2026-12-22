@@ -1,7 +1,29 @@
 // Helpers adapted from oc-quota src/commands.mjs (MIT, see THIRD_PARTY_NOTICES.md).
 import type { ProxyEntry } from './proxies'
 
-export const NO_PROXY = 'localhost,127.0.0.1,::1'
+export const NO_PROXY =
+  'localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid'
+
+/**
+ * Joins NO_PROXY lists while preserving order and dropping duplicates. Existing
+ * entries from the person's environment are kept instead of being overwritten.
+ */
+export function mergeNoProxy(...sources: Array<string | undefined | null>): string {
+  const seen = new Set<string>()
+  const entries: string[] = []
+  for (const source of sources) {
+    if (typeof source !== 'string') continue
+    for (const raw of source.split(/[,\s]+/)) {
+      const entry = raw.trim()
+      if (!entry) continue
+      const key = entry.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      entries.push(entry)
+    }
+  }
+  return entries.join(',')
+}
 
 const PROXY_ENV_KEYS = [
   'HTTPS_PROXY',
@@ -21,8 +43,9 @@ export function proxyEnv(
   for (const [key, value] of Object.entries(baseEnv)) {
     if (typeof value === 'string') env[key] = value
   }
-  env.NO_PROXY = NO_PROXY
-  env.no_proxy = NO_PROXY
+  const noProxy = mergeNoProxy(NO_PROXY, baseEnv.NO_PROXY, baseEnv.no_proxy)
+  env.NO_PROXY = noProxy
+  env.no_proxy = noProxy
   for (const key of PROXY_ENV_KEYS) {
     if (proxy) env[key] = proxy.url
     else delete env[key]
