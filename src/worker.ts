@@ -124,6 +124,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
   activeEnvManager = envManager
 
+  let lastStatusBarPayload = ''
   const updateStatusBar = async (snap: PoolSnapshot): Promise<void> => {
     if (!orca.host.has('statusBar.update')) return
     const { ready, total, limited, dead } = snap.pool
@@ -152,8 +153,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       .join(' — ')
     // The host rejects status bar tooltips longer than 256 characters.
     const shortTooltip = tooltip.length > 256 ? `${tooltip.slice(0, 255)}…` : tooltip
+    const payload = JSON.stringify([text, tone, shortTooltip])
+    if (payload === lastStatusBarPayload) return
     try {
       await orca.host.call('statusBar.update', { id: 'pool', text, tone, tooltip: shortTooltip })
+      lastStatusBarPayload = payload
     } catch {
       // Status bar updates are best effort; the panel still shows the state.
     }
@@ -176,9 +180,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let envScheduledKey = ''
   let envSyncSeq = 0
   let envSyncChain: Promise<void> = Promise.resolve()
-  const syncEnvironment = (force = false): Promise<void> => {
+  const syncEnvironment = (force = false, provided?: PoolSnapshot): Promise<void> => {
     if (!activeEnvManager || activeEnvManager !== envManager) return Promise.resolve()
-    const current = service.snapshot()
+    const current = provided ?? service.snapshot()
     const input = {
       useEnvironment: current.environment.useEnvironment,
       bridgeUrl: current.bridge.url,
@@ -212,7 +216,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   service.onChange = (snap) => {
     postSnapshot(snap)
     void updateStatusBar(snap)
-    void syncEnvironment()
+    void syncEnvironment(false, snap)
   }
 
   // ---- Auto-rotate trigger: agent turn finished (Chat UI and terminals) ----
@@ -333,6 +337,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // ---- Panel RPC ----
   orca.panels.handle('pool.status', async () => service.snapshot())
+
+  orca.panels.handle('pool.proxies.search', async (input) => {
+    const args: Record<string, unknown> =
+      input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {}
+    return service.searchProxies({
+      query: typeof args.query === 'string' ? args.query : '',
+      limit: args.limit
+    })
+  })
 
   orca.panels.handle('pool.reload', async () => {
     const snap = await service.reload()

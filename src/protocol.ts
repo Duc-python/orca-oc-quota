@@ -1,5 +1,5 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-import type { AddProxiesAnswer, PoolSnapshot, ReportStatus } from './types'
+import type { AddProxiesAnswer, PoolSnapshot, ProxySearchAnswer, ReportStatus } from './types'
 
 export type {
   AddProxiesAnswer,
@@ -15,6 +15,7 @@ export type {
   PoolSnapshot,
   PoolSummary,
   ProxyListIssue,
+  ProxySearchAnswer,
   ProxyView,
   ReportStatus,
   TunnelView,
@@ -31,8 +32,13 @@ export type AddProxiesOutput = AddProxiesAnswer & { snapshot: PoolSnapshot }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Current pool state. Never includes proxy URLs. */
+    /** Current pool state. Never includes proxy URLs; proxies is a capped slice. */
     'pool.status': { output: PoolSnapshot }
+    /** Search all active and disabled proxy keys without sending the whole list. */
+    'pool.proxies.search': {
+      input: { query?: string; limit?: number }
+      output: ProxySearchAnswer
+    }
     /** Advance the next-proxy pointer to the next ready proxy and persist the cursor. */
     'pool.rotate': { output: PoolSnapshot }
     /** Read the pool files again from disk. */

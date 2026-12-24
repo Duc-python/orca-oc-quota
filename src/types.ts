@@ -110,6 +110,12 @@ export type AddProxiesAnswer = {
   invalid: ProxyListIssue[]
 }
 
+export type ProxySearchAnswer = {
+  query: string
+  items: ProxyView[]
+  matched: number
+}
+
 export type PoolSnapshot = {
   configDir: string
   configFound: boolean
@@ -119,7 +125,11 @@ export type PoolSnapshot = {
   whenNoProxy: WhenNoProxy
   pool: PoolSummary
   nextProxyKey: string | null
+  /** A capped slice so very large proxy files cannot stall panel loading. */
   proxies: ProxyView[]
+  proxiesTotal: number
+  proxiesHidden: number
+  disabledCount: number
   assignments: AssignmentView[]
   busy: { probe: boolean; scan: boolean }
   lastJob: JobView | null

@@ -6,6 +6,7 @@ import {
   Card,
   Code,
   Heading,
+  Input,
   plugin,
   read,
   Row,
@@ -23,6 +24,7 @@ import type {
   ExitCheckView,
   JobView,
   PoolSnapshot,
+  ProxySearchAnswer,
   ProxyView,
   ReportStatus
 } from './types'
@@ -39,6 +41,11 @@ const copyState = atom<{ tone: 'success' | 'danger'; text: string } | null>(null
 const draftProxies = atom('')
 /** Which Environment toggle is being saved to plugin settings, or null. */
 const savingSetting = atom<string | null>(null)
+/** Server-side search over the full proxy list so huge pools stay out of the panel. */
+const proxyFilter = atom('')
+const proxySearch = atom<ProxySearchAnswer | null>(null)
+const proxySearching = atom(false)
+let proxySearchSeq = 0
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -151,6 +158,7 @@ async function doAction(
     set(snapshot, snap)
     const text = describe(snap)
     if (text) set(notice, { tone: 'neutral', text })
+    refreshActiveProxySearch()
   } catch (error) {
     set(notice, { tone: 'danger', text: errorText(error) })
   } finally {
@@ -234,6 +242,46 @@ function report(proxyKey: string, status: ReportStatus): void {
   )
 }
 
+async function searchProxies(): Promise<void> {
+  const query = read(proxyFilter).trim()
+  const seq = ++proxySearchSeq
+  if (!query) {
+    set(proxySearch, null)
+    set(proxySearching, false)
+    return
+  }
+  set(proxySearching, true)
+  try {
+    const answer = await plugin.request('pool.proxies.search', { query, limit: 50 })
+    if (seq !== proxySearchSeq) return
+    set(proxySearch, answer)
+  } catch (error) {
+    if (seq === proxySearchSeq) set(notice, { tone: 'danger', text: errorText(error) })
+  } finally {
+    if (seq === proxySearchSeq) set(proxySearching, false)
+  }
+}
+
+function clearProxyFilter(): void {
+  proxySearchSeq++
+  set(proxyFilter, '')
+  set(proxySearch, null)
+  set(proxySearching, false)
+}
+
+function refreshActiveProxySearch(): void {
+  if (read(proxyFilter).trim()) void searchProxies()
+}
+
+function updateProxyFilter(value: string): void {
+  set(proxyFilter, value)
+  if (!value.trim()) {
+    proxySearchSeq++
+    set(proxySearch, null)
+    set(proxySearching, false)
+  }
+}
+
 async function addProxies(): Promise<void> {
   if (read(pending)) return
   const text = read(draftProxies)
@@ -246,6 +294,7 @@ async function addProxies(): Promise<void> {
   try {
     const answer = await plugin.request('pool.proxies.add', { text })
     set(snapshot, answer.snapshot)
+    refreshActiveProxySearch()
     if (answer.added.length > 0) set(draftProxies, '')
     const parts: string[] = [
       answer.added.length > 0
@@ -353,9 +402,35 @@ export default function Panel() {
     'NO_PROXY=localhost,127.0.0.1,::1,0.0.0.0,.localhost,.local,.lan,.internal,.home.arpa,.localdomain,.test,.example,.invalid'
   ].join(' ')
   const exitLine = exitCheckText(snap.exitCheck)
-  const disabledCount = snap.proxies.filter((proxy) => proxy.disabled).length
+  const disabledCount = snap.disabledCount
   const saving = read(savingSetting)
   const environmentLine = environmentStatusText(snap.environment, snap.bridge.listening)
+  const filter = read(proxyFilter)
+  const filterQuery = filter.trim()
+  const search = read(proxySearch)
+  const searching = read(proxySearching)
+  const hasFilter = filterQuery.length > 0
+  const searchMatchesFilter = Boolean(
+    search && search.query.toLowerCase() === filterQuery.toLowerCase()
+  )
+  const shownProxies = hasFilter && searchMatchesFilter && search ? search.items : snap.proxies
+  const showProxyFilter =
+    snap.proxiesHidden > 0 || snap.proxiesTotal > snap.proxies.length || hasFilter || search !== null
+  let proxyListNote: string | null = null
+  if (hasFilter) {
+    if (searching) {
+      proxyListNote = 'Searching proxies…'
+    } else if (search && searchMatchesFilter) {
+      proxyListNote =
+        search.items.length < search.matched
+          ? `Showing first ${search.items.length} of ${search.matched} matches for "${search.query}" — refine the filter to narrow results.`
+          : `${search.matched} match${search.matched === 1 ? '' : 'es'} for "${search.query}".`
+    } else {
+      proxyListNote = 'Press Enter or click Search proxies to filter by proxy key.'
+    }
+  } else if (snap.proxiesHidden > 0) {
+    proxyListNote = `Showing first ${snap.proxies.length} of ${snap.proxiesTotal} proxies (${snap.proxiesHidden} hidden). Search to manage a specific proxy.`
+  }
 
   return (
     <Stack gap="md">
@@ -600,13 +675,67 @@ export default function Panel() {
             </Row>
           </Stack>
         </Card>
-        {snap.proxies.length === 0 ? (
+        {showProxyFilter ? (
+          <Card
+            title="Find proxies"
+            description="Large pools are paged to keep this panel responsive. Search by proxy key to manage any proxy."
+          >
+            <Stack gap="xs">
+              <Input
+                label="Filter proxies"
+                type="search"
+                value={filter}
+                placeholder="host:port or part of the key"
+                onChange={(value) => updateProxyFilter(value)}
+                onSubmit={() => void searchProxies()}
+              />
+              <Row gap="xs" align="center" wrap>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={working || searching || !hasFilter}
+                  onPress={() => void searchProxies()}
+                >
+                  Search proxies
+                </Button>
+                {hasFilter || search !== null ? (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={searching}
+                    onPress={clearProxyFilter}
+                  >
+                    Clear filter
+                  </Button>
+                ) : null}
+                <Text muted size="xs">
+                  Keys only — credentials stay in proxies.txt.
+                </Text>
+              </Row>
+            </Stack>
+          </Card>
+        ) : null}
+        {proxyListNote ? (
+          <Text muted size="xs">
+            {proxyListNote}
+          </Text>
+        ) : null}
+        {snap.proxiesTotal === 0 ? (
           <Text muted size="sm">
             No proxies loaded. Add lines above, edit proxies.txt, or set the oc-quota config directory in
             Settings.
           </Text>
         ) : null}
-        {snap.proxies.map((proxy) => (
+        {snap.proxiesTotal > 0 &&
+        hasFilter &&
+        searchMatchesFilter &&
+        shownProxies.length === 0 &&
+        !searching ? (
+          <Text muted size="sm">
+            No proxies match this filter.
+          </Text>
+        ) : null}
+        {shownProxies.map((proxy) => (
           <Card key={proxy.key} title={proxy.key} description={proxyDescription(proxy)}>
             <Row gap="xs" wrap>
               {proxy.disabled ? (

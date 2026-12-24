@@ -160,6 +160,15 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
   A disabled proxy card shows `disabled · excluded from the pool` with **Enable** (moves the raw
   line back into `proxies.txt`) and **Remove**. Worker logs and snapshots still never include raw
   lines or credentials.
+- **Large proxy pools stay responsive**: `pool.status` and `pool.changed` snapshots carry only the
+  first 20 proxies plus `proxiesTotal`, `proxiesHidden` and `disabledCount`, so thousands of
+  proxies cannot stall the panel or the Orca Plugins page. When proxies are hidden, the Proxies
+  section shows **Find proxies**: type a host, port or key fragment and press Enter / **Search
+  proxies** to search every active and disabled proxy key in the worker (first 50 matches shown,
+  up to 100 per request, keys only — never credentials). **Clear filter** returns to the default
+  slice. The count badges still reflect the full pool. The worker caches the parsed pool/state
+  files keyed by file mtime and size, so bridge activity snapshots do not repeatedly re-read huge
+  proxy lists, and identical status bar updates are skipped.
 - The worker watches the config directory for changes to `proxies.txt`, `config.json` and the
   `.off` file and reloads automatically after a short debounce (150 ms), logging `proxy files
   changed on disk; reloaded`. External edits therefore appear in the panel and in the next

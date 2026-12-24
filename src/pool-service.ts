@@ -44,6 +44,7 @@ import type {
   HealthCheckView,
   JobView,
   PoolSnapshot,
+  ProxySearchAnswer,
   ProxyView,
   ReportStatus,
   TunnelView,
@@ -52,6 +53,11 @@ import type {
 
 const MAX_TAB_BRIDGES = 24
 const AUTO_TURN_GRACE_MS = 1200
+// The panel cannot render thousands of proxy cards or parse a huge snapshot at
+// startup. Keep the live snapshot small and offer a search RPC for the rest.
+const SNAPSHOT_PROXY_LIMIT = 20
+const PROXY_SEARCH_DEFAULT_LIMIT = 50
+const PROXY_SEARCH_MAX_LIMIT = 100
 
 export type PoolServiceOptions = {
   configDir?: string
@@ -201,6 +207,7 @@ export class PoolService {
   private readonly onLog?: (message: string) => void
   private readonly onNotify?: (title: string, body: string) => void
   private cache: PoolCache | null = null
+  private cacheStamp = ''
   private cursorValue: number | null = null
   private bridgeProxyKey: string | null = null
   private assignments: AssignmentView[] = []
@@ -508,8 +515,30 @@ export class PoolService {
     return this.snapshot()
   }
 
-  private refreshSync(): PoolCache {
+  private fileStamp(files: string[]): string {
+    return files
+      .map((file) => {
+        try {
+          const stat = fs.statSync(file)
+          return `${file}:${stat.mtimeMs}:${stat.size}`
+        } catch {
+          return `${file}:missing`
+        }
+      })
+      .join('|')
+  }
+
+  private refreshSync(force = false): PoolCache {
     const config = loadConfig(this.configDirInput)
+    const stamp = this.fileStamp([
+      config.configPath,
+      config.proxyFile,
+      config.stateFile,
+      disabledProxyFile(config)
+    ])
+    // Snapshots are emitted on bridge activity too. Only re-read the big proxy
+    // and state files when one of them actually changed since the last read.
+    if (!force && this.cache && stamp === this.cacheStamp) return this.cache
     const loaded = loadProxies(config.proxyFile)
     const state = loadState(config.stateFile)
     if (this.cursorValue !== null) state.cursor = this.cursorValue
@@ -524,6 +553,7 @@ export class PoolService {
       configFound: fs.existsSync(config.configPath)
     }
     this.cache = cache
+    this.cacheStamp = stamp
     return cache
   }
 
@@ -641,30 +671,19 @@ export class PoolService {
     return { minutes: this.autoScanMinutes, nextAt: this.healthNextAt }
   }
 
-  snapshot(): PoolSnapshot {
-    const cache = this.refreshSync()
-    const now = Date.now()
-    const summary = poolSummary(cache.state, cache.proxies, now)
-
+  private disabledEntries(cache: PoolCache): ProxyEntry[] {
     const activeKeys = new Set(cache.proxies.map((proxy) => proxy.key))
-    const proxies: ProxyView[] = cache.proxies.map((proxy) => {
-      const entry = cache.state.entries[proxy.key]
-      const cooling = isCooling(entry, now)
-      const until = cooling ? Number(entry?.until) : null
+    return readProxyEntries(disabledProxyFile(cache.config)).filter((proxy) => !activeKeys.has(proxy.key))
+  }
+
+  private proxyView(
+    proxy: ProxyEntry,
+    disabled: boolean,
+    state: OcpState,
+    now: number
+  ): ProxyView {
+    if (disabled) {
       return {
-        key: proxy.key,
-        status: entry?.status ?? 'new',
-        cooling,
-        until,
-        cooldownMs: until !== null ? Math.max(0, until - now) : null,
-        note: entry?.note ?? '',
-        disabled: false
-      }
-    })
-    const disabled = readProxyEntries(disabledProxyFile(cache.config))
-    for (const proxy of disabled) {
-      if (activeKeys.has(proxy.key)) continue
-      proxies.push({
         key: proxy.key,
         status: 'disabled',
         cooling: false,
@@ -672,8 +691,71 @@ export class PoolService {
         cooldownMs: null,
         note: '',
         disabled: true
-      })
+      }
     }
+    const entry = state.entries[proxy.key]
+    const cooling = isCooling(entry, now)
+    const until = cooling ? Number(entry?.until) : null
+    return {
+      key: proxy.key,
+      status: entry?.status ?? 'new',
+      cooling,
+      until,
+      cooldownMs: until !== null ? Math.max(0, until - now) : null,
+      note: entry?.note ?? '',
+      disabled: false
+    }
+  }
+
+  private selectProxyViews(
+    cache: PoolCache,
+    disabled: ProxyEntry[],
+    queryLower: string,
+    limit: number,
+    now: number
+  ): { items: ProxyView[]; matched: number } {
+    const items: ProxyView[] = []
+    let matched = 0
+    const consider = (proxy: ProxyEntry, isDisabled: boolean): void => {
+      if (queryLower && !proxy.key.toLowerCase().includes(queryLower)) return
+      matched++
+      if (items.length < limit) {
+        items.push(this.proxyView(proxy, isDisabled, cache.state, now))
+      }
+    }
+    for (const proxy of cache.proxies) consider(proxy, false)
+    for (const proxy of disabled) consider(proxy, true)
+    return { items, matched }
+  }
+
+  /** Searches all active/disabled proxy keys without sending the whole list to the panel. */
+  searchProxies(input: { query?: unknown; limit?: unknown } = {}): ProxySearchAnswer {
+    const rawQuery = typeof input.query === 'string' ? input.query : ''
+    const query = rawQuery.trim()
+    const rawLimit = Number(input.limit)
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.min(PROXY_SEARCH_MAX_LIMIT, Math.max(1, Math.trunc(rawLimit)))
+        : PROXY_SEARCH_DEFAULT_LIMIT
+    const cache = this.refreshSync()
+    const disabled = this.disabledEntries(cache)
+    const selected = this.selectProxyViews(
+      cache,
+      disabled,
+      query.toLowerCase(),
+      limit,
+      Date.now()
+    )
+    return { query, items: selected.items, matched: selected.matched }
+  }
+
+  snapshot(): PoolSnapshot {
+    const cache = this.refreshSync()
+    const now = Date.now()
+    const summary = poolSummary(cache.state, cache.proxies, now)
+    const disabled = this.disabledEntries(cache)
+    const selected = this.selectProxyViews(cache, disabled, '', SNAPSHOT_PROXY_LIMIT, now)
+    const proxiesTotal = cache.proxies.length + disabled.length
 
     return {
       configDir: cache.config.configDir,
@@ -684,7 +766,10 @@ export class PoolService {
       whenNoProxy: this.whenNoProxy,
       pool: summary,
       nextProxyKey: this.peekNextKey(cache, now),
-      proxies,
+      proxies: selected.items,
+      proxiesTotal,
+      proxiesHidden: Math.max(0, proxiesTotal - selected.items.length),
+      disabledCount: disabled.length,
       assignments: this.assignments.map((entry) => ({ ...entry })),
       busy: { ...this.busy },
       lastJob: this.lastJob ? { ...this.lastJob } : null,
@@ -721,7 +806,7 @@ export class PoolService {
     this.cursorValue = null
     this.bridgeProxyKey = null
     this.tabCursorValue = null
-    this.refreshSync()
+    this.refreshSync(true)
     this.ensureWatchers(true)
     return this.snapshot()
   }

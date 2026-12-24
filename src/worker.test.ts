@@ -5,7 +5,7 @@ import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { PoolService } from './pool-service'
-import type { PoolSnapshot } from './types'
+import type { PoolSnapshot, ProxySearchAnswer } from './types'
 import { openBridgeTunnel, startFakeHttpProxy, startRelayingHttpProxy, unusedPort } from './test-utils'
 
 // Keep worker tests from ever reaching a real local Orca runtime/settings file.
@@ -1053,5 +1053,47 @@ test('worker auto-applies and restores the Orca Environment line through the loc
     fs.rmSync(dir, { recursive: true, force: true })
     for (const socket of sockets) socket.destroy()
     await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('worker caps large proxy snapshots and searches the full pool by key', async () => {
+  const proxies: string[] = []
+  for (let i = 0; i < 60; i++) proxies.push(`http://user:pass@127.0.0.1:${19000 + i}`)
+  const fixture = makeFixture(proxies)
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  try {
+    const mounted = await mountFor(fixture)
+    worker = mounted.worker
+    const snap: PoolSnapshot = await worker.request('pool.status')
+    assert.equal(snap.pool.total, 60)
+    assert.equal(snap.proxiesTotal, 60)
+    assert.equal(snap.proxiesHidden, 40)
+    assert.equal(snap.disabledCount, 0)
+    assert.equal(snap.proxies.length, 20)
+    assert.equal(JSON.stringify(snap).includes('user:pass'), false)
+
+    const found: ProxySearchAnswer = await worker.request('pool.proxies.search', {
+      query: '19059',
+      limit: 10
+    })
+    assert.equal(found.query, '19059')
+    assert.equal(found.matched, 1)
+    assert.equal(found.items.length, 1)
+    assert.equal(found.items[0].key, '127.0.0.1:19059')
+    assert.equal(JSON.stringify(found).includes('user:pass'), false)
+
+    const many: ProxySearchAnswer = await worker.request('pool.proxies.search', {
+      query: '127.0.0.1:190',
+      limit: 5
+    })
+    assert.equal(many.matched, 60)
+    assert.equal(many.items.length, 5)
+
+    const none: ProxySearchAnswer = await worker.request('pool.proxies.search', { query: 'not-there' })
+    assert.equal(none.matched, 0)
+    assert.deepEqual(none.items, [])
+  } finally {
+    await worker?.deactivate()
+    fixture.cleanup()
   }
 })

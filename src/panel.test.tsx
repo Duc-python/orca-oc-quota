@@ -3,6 +3,35 @@ import * as panel from './panel'
 import type { PoolSnapshot } from './types'
 
 function fixtureSnapshot(overrides: Partial<PoolSnapshot> = {}): PoolSnapshot {
+  const proxies: PoolSnapshot['proxies'] = overrides.proxies ?? [
+    {
+      key: '127.0.0.1:18081',
+      status: 'ok',
+      cooling: false,
+      until: null,
+      cooldownMs: null,
+      note: '',
+      disabled: false
+    },
+    {
+      key: '127.0.0.1:18082',
+      status: 'limited',
+      cooling: true,
+      until: 1_700_000_000_000,
+      cooldownMs: 3_600_000,
+      note: 'free limit',
+      disabled: false
+    },
+    {
+      key: '127.0.0.1:18083',
+      status: 'new',
+      cooling: false,
+      until: null,
+      cooldownMs: null,
+      note: '',
+      disabled: false
+    }
+  ]
   return {
     configDir: 'C:/Users/demo/.config/ocp',
     configFound: true,
@@ -12,35 +41,10 @@ function fixtureSnapshot(overrides: Partial<PoolSnapshot> = {}): PoolSnapshot {
     whenNoProxy: 'block',
     pool: { total: 3, ready: 2, limited: 1, dead: 0, earliestCooldownAt: 1_700_000_000_000 },
     nextProxyKey: '127.0.0.1:18081',
-    proxies: [
-      {
-        key: '127.0.0.1:18081',
-        status: 'ok',
-        cooling: false,
-        until: null,
-        cooldownMs: null,
-        note: '',
-        disabled: false
-      },
-      {
-        key: '127.0.0.1:18082',
-        status: 'limited',
-        cooling: true,
-        until: 1_700_000_000_000,
-        cooldownMs: 3_600_000,
-        note: 'free limit',
-        disabled: false
-      },
-      {
-        key: '127.0.0.1:18083',
-        status: 'new',
-        cooling: false,
-        until: null,
-        cooldownMs: null,
-        note: '',
-        disabled: false
-      }
-    ],
+    proxies,
+    proxiesTotal: overrides.proxiesTotal ?? proxies.length,
+    proxiesHidden: overrides.proxiesHidden ?? 0,
+    disabledCount: overrides.disabledCount ?? proxies.filter((proxy) => proxy.disabled).length,
     assignments: [
       {
         terminalId: 'term-1',
@@ -412,6 +416,54 @@ test('Add proxies, disable, enable and remove buttons forward the expected input
     { name: 'pool.proxies.enable', input: { key: '127.0.0.1:18084' } },
     { name: 'pool.proxies.remove', input: { key: '127.0.0.1:18081' } }
   ])
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('panel caps large proxy lists and searches the full pool on demand', async () => {
+  const base = fixtureSnapshot()
+  const hiddenProxy = {
+    key: '4fb97200.proxyfb.com:48354',
+    status: 'new',
+    cooling: false,
+    until: null,
+    cooldownMs: null,
+    note: '',
+    disabled: false
+  }
+  const snap = fixtureSnapshot({
+    proxies: base.proxies,
+    proxiesTotal: 5340,
+    proxiesHidden: 5337
+  })
+  const calls: { name: string; input: unknown }[] = []
+  const host = mockHost({
+    requests: {
+      'pool.status': snap,
+      'pool.proxies.search': (input: unknown) => {
+        calls.push({ name: 'pool.proxies.search', input })
+        return { query: '48354', items: [hiddenProxy], matched: 1 }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.settled()
+
+  assert.ok(view.find({ text: /Showing first 3 of 5340 proxies \(5337 hidden\)/ }))
+  assert.equal(view.find({ text: /4fb97200\.proxyfb\.com:48354/ }), null)
+  assert.ok(view.find({ label: 'Filter proxies' }))
+  await view.type({ label: 'Filter proxies' }, '48354')
+  assert.ok(view.find({ text: /Press Enter or click Search proxies/ }))
+  await view.press({ role: 'button', text: 'Search proxies' })
+  await view.settled()
+  assert.ok(view.find({ text: /4fb97200\.proxyfb\.com:48354/ }))
+  assert.ok(view.find({ text: /1 match for "48354"/ }))
+  assert.deepEqual(calls, [
+    { name: 'pool.proxies.search', input: { query: '48354', limit: 50 } }
+  ])
+  await view.press({ role: 'button', text: 'Clear filter' })
+  assert.ok(view.find({ text: /Showing first 3 of 5340 proxies \(5337 hidden\)/ }))
+  assert.equal(view.find({ text: /4fb97200\.proxyfb\.com:48354/ }), null)
   assert.deepEqual(view.errors, [])
   await view.unmount()
 })
