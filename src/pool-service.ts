@@ -68,6 +68,12 @@ const PROXY_SEARCH_MAX_LIMIT = 100
 const SOFT_FAILURE_WINDOW_MS = 120000
 const SOFT_FAILURE_TARGETS = 3
 const SOFT_FAILURE_MAX_ENTRIES = 500
+const QUOTA_ERROR_DEDUPE_MS = 5000
+const QUOTA_ATTRIBUTION_WINDOW_MS = 180000
+const QUOTA_LOG_POLL_MS = 1000
+const QUOTA_LOG_CHUNK_BYTES = 262144
+const QUOTA_LOG_READ_BUDGET_BYTES = 2097152
+const PROXY_ACTIVITY_LIMIT = 500
 
 export type PoolServiceOptions = {
   configDir?: string
@@ -84,6 +90,9 @@ export type PoolServiceOptions = {
   exitCheckTarget?: ExitCheckTarget
   /** Test hook for local-hostname bypass detection; defaults to DNS lookup. */
   resolveHost?: (host: string) => Promise<string[]>
+  /** OpenCode server log watched for automatic quota-limit handling. */
+  opencodeLogFile?: string
+  quotaLogPollMs?: number
   onLog?: (message: string) => void
   onNotify?: (title: string, body: string) => void
 }
@@ -114,6 +123,32 @@ type TabBridgeEntry = {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function defaultOpencodeLogFile(): string {
+  const override = String(process.env.OCP_OPENCODE_LOG_FILE ?? '').trim()
+  if (override) return path.resolve(override)
+  const xdg = String(process.env.XDG_DATA_HOME ?? '').trim()
+  const dataDir = xdg
+    ? path.join(xdg, 'opencode')
+    : path.join(os.homedir(), '.local', 'share', 'opencode')
+  return path.join(dataDir, 'log', 'opencode.log')
+}
+
+function parseLogTimestamp(line: string): number | null {
+  const match = /(?:^|\s)timestamp=(\S+)/.exec(line)
+  if (!match) return null
+  const parsed = Date.parse(match[1])
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function isServerQuotaLogLine(rawLine: string): boolean {
+  const line = rawLine.length > 8192 ? rawLine.slice(0, 8192) : rawLine
+  if (!/(?:^|\s)role=server(?:\s|$)/.test(line)) return false
+  if (!/(?:^|\s)level=ERROR(?:\s|$)/.test(line)) return false
+  return /AI\.Error(?:\.QuotaExceeded|\.RateLimit)?[^\r\n]{0,200}(?:Free usage limit reached|rate.?limit|too many requests|\b429\b)|FreeUsageLimitError|QuotaExceeded|Free usage limit reached/i.test(
+    line
+  )
 }
 
 function probeError(error: unknown): string {
@@ -255,6 +290,19 @@ export class PoolService {
   private exitCheckInFlight: Promise<PoolSnapshot> | null = null
   private lastNotifyAt = new Map<string, number>()
   private softBridgeFailures = new Map<string, { at: number; targets: Set<string> }>()
+  // Recent proxied main-bridge allocations, used to attribute OpenCode quota
+  // errors to the exact proxy that handled the model connection.
+  private proxyActivity: { at: number; proxyKey: string }[] = []
+  private opencodeLogFile: string
+  private quotaLogPollMs: number
+  private quotaLogTimer: ReturnType<typeof setInterval> | null = null
+  private quotaLogOffset: number | null = null
+  private quotaLogPartial = ''
+  private quotaLogBusy = false
+  private lastQuotaErrorAt = 0
+  private quotaSuppressUntil = 0
+  private quotaChain: Promise<void> = Promise.resolve()
+  private rotatingSticky = false
   // File watching for proxies.txt / config.json / proxies.txt.off.
   private watchers: fs.FSWatcher[] = []
   private watchedDirsKey = ''
@@ -286,11 +334,15 @@ export class PoolService {
       updatedAt: null
     }
     this.exitCheckTarget = normalizeExitTarget(options.exitCheckTarget)
+    this.opencodeLogFile = String(options.opencodeLogFile ?? '').trim() || defaultOpencodeLogFile()
+    const pollMs = Number(options.quotaLogPollMs ?? QUOTA_LOG_POLL_MS)
+    this.quotaLogPollMs = Number.isFinite(pollMs) ? Math.max(20, Math.trunc(pollMs)) : QUOTA_LOG_POLL_MS
     this.onLog = options.onLog
     this.onNotify = options.onNotify
     this.scheduleBridgeRestart()
     this.restartAutoRotateTimer()
     this.restartHealthTimer()
+    this.startQuotaLogWatcher()
     this.ensureWatchers()
   }
 
@@ -413,7 +465,176 @@ export class PoolService {
 
   private handleBridgeAllocation(allocation: BridgeAllocation): void {
     // Any proxied tunnel means a turn/interval has real traffic to rotate away from.
+    if (allocation.proxyKey !== null) {
+      this.hadBridgeTraffic = true
+      if (!allocation.direct) {
+        this.proxyActivity.push({ at: allocation.at, proxyKey: allocation.proxyKey })
+        const cutoff = allocation.at - QUOTA_ATTRIBUTION_WINDOW_MS
+        while (
+          this.proxyActivity.length > PROXY_ACTIVITY_LIMIT ||
+          (this.proxyActivity.length > 0 && this.proxyActivity[0].at < cutoff)
+        ) {
+          this.proxyActivity.shift()
+        }
+      }
+    }
+    this.scheduleEmit()
+  }
+
+  private handleTabBridgeAllocation(allocation: BridgeAllocation): void {
     if (allocation.proxyKey !== null) this.hadBridgeTraffic = true
+    this.scheduleEmit()
+  }
+
+  // ---- Automatic quota-limit handling -------------------------------------
+
+  private startQuotaLogWatcher(): void {
+    if (this.disposed || !this.opencodeLogFile || this.quotaLogTimer) return
+    this.quotaLogTimer = setInterval(() => this.pollQuotaLog(), this.quotaLogPollMs)
+    this.quotaLogTimer.unref?.()
+    this.pollQuotaLog()
+  }
+
+  private pollQuotaLog(): void {
+    if (this.disposed || this.quotaLogBusy) return
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(this.opencodeLogFile)
+    } catch {
+      return
+    }
+    if (this.quotaLogOffset === null) {
+      // Only react to lines written after the worker started; old errors belong
+      // to proxies the pool may have rotated away from long ago.
+      this.quotaLogOffset = stat.size
+      return
+    }
+    if (stat.size < this.quotaLogOffset) {
+      this.quotaLogOffset = 0
+      this.quotaLogPartial = ''
+    }
+    let remaining = stat.size - this.quotaLogOffset
+    if (remaining <= 0) return
+    this.quotaLogBusy = true
+    let fd: number | null = null
+    try {
+      fd = fs.openSync(this.opencodeLogFile, 'r')
+      let budget = QUOTA_LOG_READ_BUDGET_BYTES
+      while (remaining > 0 && budget > 0 && !this.disposed) {
+        const want = Math.min(remaining, QUOTA_LOG_CHUNK_BYTES, budget)
+        const buffer = Buffer.allocUnsafe(want)
+        const read = fs.readSync(fd, buffer, 0, want, this.quotaLogOffset)
+        if (read <= 0) break
+        this.quotaLogOffset += read
+        remaining -= read
+        budget -= read
+        this.consumeQuotaLogChunk(buffer.subarray(0, read).toString('utf8'))
+      }
+    } catch {
+      // The log file may be locked or rotated while OpenCode is writing.
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd)
+        } catch {
+          // Best effort.
+        }
+      }
+      this.quotaLogBusy = false
+    }
+  }
+
+  private consumeQuotaLogChunk(chunk: string): void {
+    const lines = (this.quotaLogPartial + chunk).split('\n')
+    this.quotaLogPartial = lines.pop() ?? ''
+    if (this.quotaLogPartial.length > 65536) {
+      this.quotaLogPartial = this.quotaLogPartial.slice(-65536)
+    }
+    for (const raw of lines) {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+      if (!line || !isServerQuotaLogLine(line)) continue
+      this.enqueueQuotaLimit(parseLogTimestamp(line) ?? Date.now())
+    }
+  }
+
+  private enqueueQuotaLimit(errorAt: number): void {
+    // Probe runs its own isolated OpenCode processes and classifies each one;
+    // its log lines must never be attributed to the main Chat UI sticky proxy.
+    if (this.busy.probe || Date.now() < this.quotaSuppressUntil) return
+    if (this.lastQuotaErrorAt && Math.abs(errorAt - this.lastQuotaErrorAt) < QUOTA_ERROR_DEDUPE_MS) {
+      return
+    }
+    this.lastQuotaErrorAt = errorAt
+    this.quotaChain = this.quotaChain
+      .then(() => this.handleQuotaLimit(errorAt))
+      .catch((error: unknown) => {
+        this.onLog?.(`oc-quota: quota handler failed: ${errorMessage(error)}`)
+      })
+  }
+
+  private resolveQuotaProxyKey(errorAt: number): string | null {
+    const upper = errorAt + 1500
+    const lower = errorAt - QUOTA_ATTRIBUTION_WINDOW_MS
+    for (let index = this.proxyActivity.length - 1; index >= 0; index--) {
+      const entry = this.proxyActivity[index]
+      if (entry.at > upper) continue
+      if (entry.at < lower) return null
+      return entry.proxyKey
+    }
+    return null
+  }
+
+  private async rotateAwayFromSticky(proxyKey: string, reason: string): Promise<string | null> {
+    if (this.disposed || this.bridgeProxyKey !== proxyKey || this.rotatingSticky) return null
+    this.rotatingSticky = true
+    try {
+      const { rotatedTo } = await this.rotate()
+      this.autoRotateLastReason = `${reason} → ${rotatedTo}`
+      this.onLog?.(`oc-quota: ${reason} on ${proxyKey}; rotated to ${rotatedTo}`)
+      this.scheduleEmit()
+      return rotatedTo
+    } catch (error) {
+      this.onLog?.(
+        `oc-quota: could not rotate away from ${proxyKey} after ${reason}: ${probeError(error)}`
+      )
+      return null
+    } finally {
+      this.rotatingSticky = false
+    }
+  }
+
+  private async handleQuotaLimit(errorAt: number): Promise<void> {
+    if (this.disposed) return
+    const proxyKey = this.resolveQuotaProxyKey(errorAt)
+    if (!proxyKey) {
+      this.onLog?.(
+        'oc-quota: OpenCode reported a quota limit without recent proxied bridge traffic; no proxy was marked limited'
+      )
+      return
+    }
+    const cache = this.refreshSync()
+    const now = Date.now()
+    if (!cache.proxies.some((proxy) => proxy.key === proxyKey)) return
+    if (isCooling(cache.state.entries[proxyKey], now)) return
+    const wasSticky = this.bridgeProxyKey === proxyKey
+    await this.report(proxyKey, 'limited', 'quota: free limit')
+    const rotatedTo =
+      wasSticky && this.bridgeProxyKey !== null && this.bridgeProxyKey !== proxyKey
+        ? this.bridgeProxyKey
+        : null
+    if (rotatedTo) {
+      this.autoRotateLastReason = `quota limit → ${rotatedTo}`
+      this.onLog?.(
+        `oc-quota: quota limit reached on ${proxyKey}; marked limited and rotated to ${rotatedTo}`
+      )
+      this.maybeNotify(
+        `quota:${proxyKey}`,
+        'oc-quota proxy quota limit',
+        `${proxyKey} hit its quota limit; marked limited and rotated to ${rotatedTo}.`
+      )
+    } else {
+      this.onLog?.(`oc-quota: quota limit reached on ${proxyKey}; marked limited`)
+    }
     this.scheduleEmit()
   }
 
@@ -885,20 +1106,18 @@ export class PoolService {
     const start = ((Math.trunc(this.cursorValue ?? 0) % count) + count) % count
 
     // The proxy currently pointed at (sticky for the bridge, or the next
-    // launch's proxy), then the next ready proxy after it. The cursor is kept
-    // on the active proxy, so rotatedTo's index becomes the new cursor.
-    let currentIndex = -1
-    for (let offset = 0; offset < count; offset++) {
-      const index = (start + offset) % count
-      if (!isCooling(cache.state.entries[cache.proxies[index].key], now)) {
-        currentIndex = index
-        break
-      }
+    // launch's proxy), then the next ready proxy after it. Keep the reference
+    // index even when the current sticky proxy is already cooling (for example
+    // right after quota detection marked it limited), so the immediate next
+    // ready proxy is selected instead of skipping it.
+    let referenceIndex = start
+    if (this.bridgeProxyKey) {
+      const stickyIndex = cache.proxies.findIndex((proxy) => proxy.key === this.bridgeProxyKey)
+      if (stickyIndex >= 0) referenceIndex = stickyIndex
     }
-    if (currentIndex < 0) throw new Error('no proxy ready to rotate to (all cooling)')
 
     for (let offset = 1; offset <= count; offset++) {
-      const index = (currentIndex + offset) % count
+      const index = (referenceIndex + offset) % count
       const proxy = cache.proxies[index]
       if (isCooling(cache.state.entries[proxy.key], now)) continue
       this.cursorValue = index
@@ -1321,7 +1540,7 @@ export class PoolService {
       resolveHost: this.resolveHost,
       isBridgePort: (port) => this.isBridgePort(port),
       onProxyFailure: (proxyKey, note, info) => this.handleBridgeFailure(proxyKey, note, info),
-      onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
+      onAllocated: (allocation) => this.handleTabBridgeAllocation(allocation),
       onTunnelEnd: () => this.handleTunnelEnd(),
       onLog: (message) => this.onLog?.(message)
     })
@@ -1359,13 +1578,17 @@ export class PoolService {
       .slice(0, 200)
     await this.updateState((state, config) => markProxy(state, proxy, status, safeNote, config))
     this.refreshSync()
+    if (status !== 'ok') await this.rotateAwayFromSticky(proxyKey, `marked ${status}`)
     return this.snapshot()
   }
 
   startScan(): PoolSnapshot {
     if (this.busy.scan || this.busy.probe) return this.snapshot()
     const cache = this.refreshSync()
-    const total = cache.proxies.length
+    const now = Date.now()
+    const total = cache.proxies.filter(
+      (proxy) => !isLimited(cache.state.entries[proxy.key], now)
+    ).length
     this.busy.scan = true
     this.lastJob = {
       kind: 'scan',
@@ -1384,7 +1607,12 @@ export class PoolService {
     const startedAt = Date.now()
     try {
       const cache = this.refreshSync()
-      const proxies = [...cache.proxies]
+      const now = Date.now()
+      // Limited proxies are on a quota cooldown; TCP reachability cannot clear
+      // that, so leave them out of the sweep entirely.
+      const proxies = cache.proxies.filter(
+        (proxy) => !isLimited(cache.state.entries[proxy.key], now)
+      )
       if (!proxies.length) {
         this.lastJob = {
           kind: 'scan',
@@ -1394,7 +1622,9 @@ export class PoolService {
           ok: 0,
           limited: 0,
           dead: 0,
-          message: cache.error ?? 'no proxies to scan'
+          message:
+            cache.error ??
+            (cache.proxies.length > 0 ? 'no proxies to scan (all limited)' : 'no proxies to scan')
         }
         return
       }
@@ -1546,6 +1776,9 @@ export class PoolService {
       if (isLimited(state.entries[proxy.key], Date.now()) && status === 'ok') return
       markProxy(state, proxy, status, note, config)
     })
+    if (status === 'limited' || status === 'dead') {
+      await this.rotateAwayFromSticky(proxy.key, `probe ${status}`)
+    }
   }
 
   private async executeProbe(
@@ -1667,6 +1900,7 @@ export class PoolService {
         // Temp cleanup is best effort.
       }
       this.busy.probe = false
+      this.quotaSuppressUntil = Date.now() + 3000
       // Preserve the final counts on the job even when the loop threw early.
       this.lastJob = {
         ...job,
@@ -1694,6 +1928,10 @@ export class PoolService {
     if (this.healthTimer) {
       clearTimeout(this.healthTimer)
       this.healthTimer = null
+    }
+    if (this.quotaLogTimer) {
+      clearInterval(this.quotaLogTimer)
+      this.quotaLogTimer = null
     }
     if (this.watchTimer) {
       clearTimeout(this.watchTimer)

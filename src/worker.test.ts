@@ -8,10 +8,15 @@ import { PoolService } from './pool-service'
 import type { PoolSnapshot, ProxySearchAnswer } from './types'
 import { openBridgeTunnel, startFakeHttpProxy, startRelayingHttpProxy, unusedPort } from './test-utils'
 
-// Keep worker tests from ever reaching a real local Orca runtime/settings file.
+// Keep worker tests from ever reaching a real local Orca runtime/settings file
+// or the real OpenCode log.
 process.env.OCP_ORCA_RUNTIME_FILE = path.join(
   os.tmpdir(),
   `ocp-worker-test-missing-runtime-${process.pid}.json`
+)
+process.env.OCP_OPENCODE_LOG_FILE = path.join(
+  os.tmpdir(),
+  `ocp-worker-test-missing-opencode-log-${process.pid}.log`
 )
 
 type Fixture = {
@@ -756,6 +761,96 @@ test('Scan TCP retries a transient refusal before marking a proxy dead', async (
     fixture.cleanup()
     if (restarted) await new Promise<void>((resolve) => restarted!.close(() => resolve()))
     await new Promise<void>((resolve) => live.close(() => resolve()))
+  }
+})
+
+test('OpenCode quota-limit log marks the sticky proxy limited, rotates and skips it in scans', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  const fixture = makeFixture([keyA, keyB])
+  const logFile = path.join(fixture.dir, 'opencode.log')
+  fs.writeFileSync(logFile, '')
+  const logs: string[] = []
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: 0,
+    opencodeLogFile: logFile,
+    quotaLogPollMs: 25,
+    onLog: (message) => logs.push(message)
+  })
+  try {
+    const bridgeUrl = await waitFor(async () => {
+      const current = service.snapshot()
+      assert.equal(current.bridge.listening, true)
+      return current.bridge.url
+    })
+    const tunnel = await openBridgeTunnel(bridgeUrl, '93.184.216.34:443')
+    assert.match(tunnel.status, /^HTTP\/1\.1 200 /)
+    tunnel.write('chat')
+    assert.equal(await tunnel.nextData(), 'chat')
+    await waitFor(() => {
+      assert.equal(service.snapshot().nextProxyKey, keyA)
+    })
+
+    const ts = new Date().toISOString()
+    fs.appendFileSync(
+      logFile,
+      `timestamp=${ts} level=ERROR run=abc message="Failed to drain Session" cause="AI.Error: Free usage limit reached. Free models work in OpenCode" role=server sessionID=ses_test\n`
+    )
+    const after = await waitFor(() => {
+      const current = service.snapshot()
+      assert.equal(current.pool.limited, 1)
+      assert.equal(current.nextProxyKey, keyB)
+      return current
+    })
+    const limited = after.proxies.find((proxy) => proxy.key === keyA)
+    assert.equal(limited?.status, 'limited')
+    assert.equal(limited?.cooling, true)
+    assert.equal(limited?.note, 'quota: free limit')
+    assert.equal(after.pool.ready, 1)
+    await tunnel.closed
+    assert.ok(logs.some((line) => /quota limit reached/.test(line) && line.includes(keyA)))
+    assert.ok(logs.some((line) => line.includes(`rotated to ${keyB}`)))
+
+    // New traffic uses the new sticky proxy. A delayed duplicate error line
+    // from the same burst must not also mark the replacement proxy limited.
+    const second = await openBridgeTunnel(bridgeUrl, '93.184.216.35:443')
+    assert.match(second.status, /^HTTP\/1\.1 200 /)
+    second.write('next')
+    assert.equal(await second.nextData(), 'next')
+    assert.equal(upstreamB.requests.length, 1)
+    fs.appendFileSync(
+      logFile,
+      `timestamp=${new Date(Date.parse(ts) + 2000).toISOString()} level=ERROR run=def message="Failed to drain Session" cause="AI.Error: Free usage limit reached" role=server sessionID=ses_test2\n`
+    )
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const stable = service.snapshot()
+    assert.equal(stable.pool.limited, 1)
+    assert.equal(stable.pool.ready, 1)
+    assert.equal(stable.nextProxyKey, keyB)
+    assert.equal(stable.proxies.find((proxy) => proxy.key === keyB)?.status, 'new')
+    second.close()
+    await second.closed
+
+    // TCP scan leaves limited proxies on their quota cooldown and out of the job.
+    const started = service.startScan()
+    assert.equal(started.lastJob?.total, 1)
+    const scanned = await waitFor(() => {
+      const current = service.snapshot()
+      assert.equal(current.busy.scan, false)
+      return current
+    })
+    assert.match(scanned.lastJob?.message ?? '', /TCP reachable 1\/1/)
+    assert.equal(scanned.lastJob?.total, 1)
+    assert.equal(scanned.pool.limited, 1)
+    assert.equal(scanned.proxies.find((proxy) => proxy.key === keyA)?.status, 'limited')
+  } finally {
+    await service.dispose()
+    fixture.cleanup()
+    await upstreamA.close()
+    await upstreamB.close()
   }
 })
 

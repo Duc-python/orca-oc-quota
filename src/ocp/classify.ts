@@ -27,9 +27,11 @@ export function classify(
   const timedOut = options.timedOut === true
   const expectOk = options.expectOk === true
 
-  if (expectOk && OK_LINE.test(body)) return { status: 'ok', note: 'reply' }
+  // Quota/rate-limit errors win over a stray "ok" line in logs so a limited
+  // proxy is never mistaken for a healthy one.
   if (FREE_LIMIT.test(body)) return { status: 'limited', note: 'free limit' }
   if (RATE_LIMIT.test(body)) return { status: 'limited', note: 'rate limit' }
+  if (expectOk && OK_LINE.test(body)) return { status: 'ok', note: 'reply' }
   // An auth failure is proxy/credential specific, not a daily quota: park it on
   // the short dead cooldown instead of hiding it for the 6h limit window.
   if (AUTH.test(body)) return { status: 'dead', note: 'auth' }

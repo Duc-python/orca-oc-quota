@@ -143,10 +143,23 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
 - **Probe** checks the first `probeCount` ready proxies; **Probe all** checks every ready proxy.
   Each probe runs `opencode run --standalone` through that proxy with an isolated temporary
   `OPENCODE_CONFIG_DIR` / `OPENCODE_DB` and classifies the result (ok, limited / rate limit, auth,
-  proxy down, timeout, exit code). Results are written to `state.json` with cooldowns.
-- **Scan TCP** tests TCP reachability of every active proxy. Failed probes are retried once after a
-  short pause at lower concurrency with a longer timeout before a proxy is marked dead (`tcp`); TCP
-  reachability never clears a quota (`limited`) cooldown.
+  proxy down, timeout, exit code). Results are written to `state.json` with cooldowns. If a probe
+  marks the current sticky proxy `limited` or `dead`, the plugin immediately rotates to the next
+  ready proxy and closes live main-bridge tunnels.
+- **Scan TCP** tests TCP reachability of every active proxy except proxies on a quota (`limited`)
+  cooldown, which are skipped and left untouched. Failed probes are retried once after a short pause
+  at lower concurrency with a longer timeout before a proxy is marked dead (`tcp`); TCP reachability
+  never clears a quota (`limited`) cooldown.
+- **Automatic quota detection during Chat UI traffic** watches the OpenCode server log
+  (`~/.local/share/opencode/log/opencode.log`; override with `OCP_OPENCODE_LOG_FILE`) for new
+  `role=server` errors such as `AI.Error: Free usage limit reached` or rate-limit errors. The error
+  is attributed to the main-bridge proxy that carried recent proxied traffic, marked `limited`
+  (`quota: free limit`, long quota cooldown), and if it was the sticky proxy the plugin immediately
+  rotates to the next ready proxy and closes live main-bridge tunnels so Chat UI reconnects through
+  the new proxy. Errors are deduplicated in 5-second bursts, old lines written before the worker
+  started are ignored, and lines emitted while a Probe is running are never attributed to the
+  sticky proxy. Only structured Chat UI (`role=server`) traffic is watched; terminal tab proxies
+  are still checked with **Probe**.
 - **Reload** re-reads the pool files from disk, discarding cached state.
 - **Add proxies** (in the Proxies section) is a multi-line box: paste one proxy per line and press
   **Add proxies** or `Ctrl+Enter`. Valid new lines are appended to `proxies.txt`; lines that match
@@ -157,7 +170,9 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
 - Each **active** proxy card has **Disable** (moves its raw line out of `proxies.txt` into the
   sibling `<proxyFile>.off`, e.g. `proxies.txt.off`, so `oc-quota` and the CLI ignore it),
   **Mark limited** (quota cooldown), **Mark dead** (short cooldown) and **Reset** (clear cooldown /
-  mark ok). Each card also has **Remove**, which deletes the line from the active or disabled file.
+  mark ok). Marking the current sticky proxy limited or dead also rotates to the next ready proxy
+  and closes live main-bridge tunnels. Each card also has **Remove**, which deletes the line from
+  the active or disabled file.
   A disabled proxy card shows `disabled · excluded from the pool` with **Enable** (moves the raw
   line back into `proxies.txt`) and **Remove**. Worker logs and snapshots still never include raw
   lines or credentials.
@@ -355,10 +370,10 @@ tab bridges are not auto-rotated.
 **Background TCP scan** (`autoScanMinutes`, default 15, `0` = off) runs the same TCP
 reachability check as **Scan TCP** for every active proxy on that interval, but only when no probe
 or scan is already running (a tick during a running job is skipped and the next tick is scheduled
-from then). Failed probes are retried once with a longer timeout at lower concurrency; proxies that
-still do not answer are marked dead with the `tcp` note on the short cooldown. Reachable proxies are
-marked ok, and TCP checks never clear a quota (`limited`) cooldown. The panel shows the interval and
-next run time.
+from then). Proxies on a quota (`limited`) cooldown are skipped. Failed probes are retried once with
+a longer timeout at lower concurrency; proxies that still do not answer are marked dead with the
+`tcp` note on the short cooldown. Reachable proxies are marked ok, and TCP checks never clear a quota
+(`limited`) cooldown. The panel shows the interval and next run time.
 
 ### Limitations
 
@@ -444,6 +459,11 @@ runs; the worker reloads on change.
   proxies** in the panel).
 - **"No ready oc-quota proxy"** — every proxy is cooling, dead or the list is empty. Run **Probe**
   or **Scan TCP**, wait for cooldowns, or set **When no proxy is ready** to `direct`.
+- **Chat says "Free usage limit reached" but the proxy stays ready** — normal OpenCode traffic is
+  watched automatically from `~/.local/share/opencode/log/opencode.log`; check the worker log for
+  `quota limit reached on … marked limited and rotated to …`. If the OpenCode log lives elsewhere,
+  set `OCP_OPENCODE_LOG_FILE` for the Orca process and reload the plugin. Terminal tab traffic uses
+  its own pinned proxy and is checked with **Probe**.
 - **Bridge card shows `Error` / "bridge port 43128 is already in use"** — another process (or a
   second Orca window with this plugin) owns the port. Set a different **Local bridge port** in
   Settings; while **Use Environment line** is on, the plugin updates Orca's Environment line
