@@ -1,7 +1,7 @@
 import { createServer as createHttpServer } from 'node:http'
 import net from 'node:net'
 import { assert, test } from 'orca/testing'
-import { PoolBridge, type BridgeAllocation, type BridgeProxy } from './bridge'
+import { PoolBridge, type BridgeAllocation, type BridgeProxy, type ProxyFailureInfo } from './bridge'
 import {
   openBridgeTunnel,
   startFakeHttpProxy,
@@ -27,7 +27,7 @@ function bridgeFor(
   pickProxy: (exclude: ReadonlySet<string>) => { proxy: BridgeProxy | null; error: string | null },
   options: {
     directWhenEmpty?: boolean
-    onFailure?: (key: string, note: string) => void
+    onFailure?: (key: string, note: string, info: ProxyFailureInfo) => void
     onAllocated?: (allocation: BridgeAllocation) => void
     shouldBypass?: (host: string) => boolean
     resolveHost?: (host: string) => Promise<string[]>
@@ -42,7 +42,7 @@ function bridgeFor(
     shouldBypass: options.shouldBypass,
     resolveHost: options.resolveHost ?? (async () => []),
     isBridgePort: options.isBridgePort,
-    onProxyFailure: (key, note) => options.onFailure?.(key, note),
+    onProxyFailure: (key, note, info) => options.onFailure?.(key, note, info),
     onAllocated: (allocation) => options.onAllocated?.(allocation),
     onLog: options.onLog ?? (() => undefined)
   })
@@ -99,6 +99,84 @@ test('PoolBridge tunnels CONNECT bytes through an authenticated HTTP upstream', 
   } finally {
     await bridge.stop()
     await upstream.close()
+  }
+})
+
+test('PoolBridge classifies a per-target CONNECT 502 separately from a proxy failure', async () => {
+  const rejecting = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
+    })
+  })
+  await new Promise<void>((resolve) => rejecting.listen(0, '127.0.0.1', resolve))
+  const rejectingAddress = rejecting.address()
+  const rejectingPort = typeof rejectingAddress === 'object' && rejectingAddress ? rejectingAddress.port : 0
+  const upstream = await startFakeHttpProxy()
+  const badKey = `127.0.0.1:${rejectingPort}`
+  const goodKey = `127.0.0.1:${upstream.port}`
+  const failures: { key: string; note: string; info: ProxyFailureInfo }[] = []
+  const bridge = bridgeFor(
+    (exclude) => {
+      if (!exclude.has(badKey)) {
+        return { proxy: { key: badKey, url: `http://127.0.0.1:${rejectingPort}` }, error: null }
+      }
+      return { proxy: { key: goodKey, url: `http://127.0.0.1:${upstream.port}` }, error: null }
+    },
+    { onFailure: (key, note, info) => failures.push({ key, note, info }) }
+  )
+  try {
+    const state = await bridge.start()
+    const tunnel = await openBridgeTunnel(state.url, 'blocked.example:443')
+    assert.match(tunnel.status, /^HTTP\/1\.1 200 /)
+    tunnel.write('works')
+    assert.equal(await tunnel.nextData(), 'works')
+    assert.equal(failures.length, 1)
+    assert.equal(failures[0].key, badKey)
+    assert.equal(failures[0].note, 'bridge: upstream CONNECT 502')
+    assert.deepEqual(failures[0].info, { target: 'blocked.example:443', kind: 'target' })
+    tunnel.close()
+  } finally {
+    await bridge.stop()
+    await upstream.close()
+    await new Promise<void>((resolve) => rejecting.close(() => resolve()))
+  }
+})
+
+test('PoolBridge treats a proxy closing the CONNECT handshake as a target failure', async () => {
+  const closing = net.createServer((socket) => {
+    socket.once('data', () => socket.destroy())
+  })
+  await new Promise<void>((resolve) => closing.listen(0, '127.0.0.1', resolve))
+  const closingAddress = closing.address()
+  const closingPort = typeof closingAddress === 'object' && closingAddress ? closingAddress.port : 0
+  const upstream = await startFakeHttpProxy()
+  const badKey = `127.0.0.1:${closingPort}`
+  const goodKey = `127.0.0.1:${upstream.port}`
+  const failures: { key: string; note: string; info: ProxyFailureInfo }[] = []
+  const bridge = bridgeFor(
+    (exclude) => {
+      if (!exclude.has(badKey)) {
+        return { proxy: { key: badKey, url: `http://127.0.0.1:${closingPort}` }, error: null }
+      }
+      return { proxy: { key: goodKey, url: `http://127.0.0.1:${upstream.port}` }, error: null }
+    },
+    { onFailure: (key, note, info) => failures.push({ key, note, info }) }
+  )
+  try {
+    const state = await bridge.start()
+    const tunnel = await openBridgeTunnel(state.url, 'blocked.example:443')
+    assert.match(tunnel.status, /^HTTP\/1\.1 200 /)
+    tunnel.write('works')
+    assert.equal(await tunnel.nextData(), 'works')
+    assert.equal(failures.length, 1)
+    assert.equal(failures[0].key, badKey)
+    assert.match(failures[0].note, /^bridge: upstream closed during handshake/)
+    assert.deepEqual(failures[0].info, { target: 'blocked.example:443', kind: 'target' })
+    tunnel.close()
+  } finally {
+    await bridge.stop()
+    await upstream.close()
+    await new Promise<void>((resolve) => closing.close(() => resolve()))
   }
 })
 

@@ -144,8 +144,9 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
   Each probe runs `opencode run --standalone` through that proxy with an isolated temporary
   `OPENCODE_CONFIG_DIR` / `OPENCODE_DB` and classifies the result (ok, limited / rate limit, auth,
   proxy down, timeout, exit code). Results are written to `state.json` with cooldowns.
-- **Scan TCP** tests TCP reachability of every active proxy. Unreachable proxies are marked dead
-  (`tcp`); TCP reachability never clears a quota (`limited`) cooldown.
+- **Scan TCP** tests TCP reachability of every active proxy. Failed probes are retried once after a
+  short pause at lower concurrency with a longer timeout before a proxy is marked dead (`tcp`); TCP
+  reachability never clears a quota (`limited`) cooldown.
 - **Reload** re-reads the pool files from disk, discarding cached state.
 - **Add proxies** (in the Proxies section) is a multi-line box: paste one proxy per line and press
   **Add proxies** or `Ctrl+Enter`. Valid new lines are appended to `proxies.txt`; lines that match
@@ -230,12 +231,17 @@ proxy (even though OpenCode opens several tunnels for the API, telemetry and pac
 several Chat UI tabs share the current sticky proxy. The bridge dials the upstream through HTTP,
 HTTPS, SOCKS4/4a or SOCKS5/5h (credentials included) and pipes bytes both ways.
 
-If the upstream cannot be reached, the bridge reports that proxy as `dead` (`bridge: …` note,
-short cooldown), clears the sticky choice and fails over to the following ready proxy within the
-same connection (up to 3 attempts); the sticky pointer then stays on the proxy that worked. On
-failure it also calls Orca's `notifications.show` (when `notifyOnFailover` is on and the host API
-is available), throttled to at most once per proxy every 5 seconds; notifications name the proxy
-key and failure note, never credentials. If the pool is blocked (all cooling in `block` mode) the
+If the upstream itself cannot be reached (TCP connect failure, connect timeout or proxy auth
+rejection), the bridge reports that proxy as `dead` (`bridge: …` note, short cooldown), clears the
+sticky choice and fails over to the following ready proxy within the same connection (up to 3
+attempts); the sticky pointer then stays on the proxy that worked. Failures on the CONNECT/handshake
+path after the upstream accepted TCP (for example `upstream CONNECT 502`, a stalled or closed
+handshake, or a SOCKS connect refusal for one host) are treated as target-specific: that connection
+still fails over to another ready proxy, but the sticky proxy is kept and is only cooled if it fails
+3 distinct targets within 2 minutes. When the bridge retires a proxy it also calls Orca's
+`notifications.show` (when `notifyOnFailover` is on and the host API is available), throttled to at
+most once per proxy every 5 seconds; notifications name the proxy key and failure note, never
+credentials. If the pool is blocked (all cooling in `block` mode) the
 bridge answers `503 Service Unavailable`; in `direct` mode it connects to the target directly. Bad
 requests get `400`/`431`; unreachable origins through a proxy get `502`. The cursor sits on the
 sticky proxy and is persisted to `state.json`, shared with terminals, the panel and the `ocp` CLI.
@@ -293,8 +299,10 @@ in Active/Total tunnels, and are recorded internally as bypassed, but they are n
    proxy, up to 20 recent). It never sets `OPENCODE_CONFIG_DIR`, `OPENCODE_DB` or `ORCA_*`
    variables and leaves other agents untouched.
 5. The terminal's connections go through its tab bridge to its dedicated proxy. If that proxy
-   fails, the tab bridge reports it `dead` (`bridge: …`) and fails over within the same connection
-   to the next ready proxy, keeping the tab on the new proxy. Other tabs keep their own proxies.
+   itself fails, the tab bridge reports it `dead` (`bridge: …`) and fails over within the same
+   connection to the next ready proxy, keeping the tab on the new proxy. A target-specific
+   CONNECT/handshake failure uses a temporary fallback for that connection and keeps the tab pinned
+   unless the proxy fails 3 distinct targets within 2 minutes. Other tabs keep their own proxies.
    Other agent launches pass through untouched.
 
 **Rotate proxy** and auto-rotate act on the **main Chat UI bridge** only. Terminal tab bridges keep
@@ -347,9 +355,10 @@ tab bridges are not auto-rotated.
 **Background TCP scan** (`autoScanMinutes`, default 15, `0` = off) runs the same TCP
 reachability check as **Scan TCP** for every active proxy on that interval, but only when no probe
 or scan is already running (a tick during a running job is skipped and the next tick is scheduled
-from then). Unreachable proxies are marked dead with the `tcp` note on the short cooldown; reachable
-proxies are marked ok, and TCP checks never clear a quota (`limited`) cooldown. The panel shows the
-interval and next run time.
+from then). Failed probes are retried once with a longer timeout at lower concurrency; proxies that
+still do not answer are marked dead with the `tcp` note on the short cooldown. Reachable proxies are
+marked ok, and TCP checks never clear a quota (`limited`) cooldown. The panel shows the interval and
+next run time.
 
 ### Limitations
 
@@ -385,10 +394,11 @@ interval and next run time.
   requires direct WebSocket connections from the main process or a non-proxy-aware client, those
   connections will not use the pool.
 - A proxy is chosen by list cursor and cooldown state, not by live reachability at launch time.
-  Run **Scan TCP** or **Probe** to refresh reachability and quota state. Bridge failures mark a
-  proxy dead on the short cooldown and fail over within the same connection. Terminal tab bridges
-  start with the proxy pinned when the tab opened; if that proxy later dies, the tab fails over on
-  its next failed connection.
+  Run **Scan TCP** or **Probe** to refresh reachability and quota state. Proxy-level bridge failures
+  mark a proxy dead on the short cooldown and fail over within the same connection; target-specific
+  CONNECT/handshake failures only fail over that connection and keep the sticky pin unless the proxy
+  fails 3 distinct targets within 2 minutes. Terminal tab bridges start with the proxy pinned when
+  the tab opened; if that proxy later dies, the tab fails over on its next failed connection.
 - **Probe** performs real model requests through each proxy and consumes quota from limited
   proxies; it runs in the background and stops cleanly when the worker is deactivated. Background
   TCP scan opens plain TCP connections (no model request, no quota use).
@@ -479,8 +489,8 @@ runs; the worker reloads on change.
   bridge connected directly (for example `direct` mode with no ready proxy).
 - **No desktop notification on failover** — make sure **Notify on proxy failover** is enabled and
   Orca's notifications are not muted; the plugin also throttles repeats for the same proxy to one
-  per 5 seconds. Failover still happens and the proxy is marked `dead` with a `bridge: …` note;
-  worker logs record `notification failed` if Orca rejected the call.
+  per 5 seconds. Failover still happens, and when a failure retires a proxy it is marked `dead`
+  with a `bridge: …` note; worker logs record `notification failed` if Orca rejected the call.
 - **Background TCP scan runs on its own** — set **Background TCP scan (minutes)** to `0` to turn
   the scheduled scan off; **Scan TCP** still works manually. Scheduled ticks are skipped while a
   probe or scan is already running.

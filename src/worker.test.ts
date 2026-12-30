@@ -427,12 +427,13 @@ test('bridge marks an unreachable upstream dead and fails over to the next ready
       return current
     })
 
-    const tunnel = await openBridgeTunnel(state.bridge.url, 'example.com:443')
+    const target = '93.184.216.34:443'
+    const tunnel = await openBridgeTunnel(state.bridge.url, target)
     assert.match(tunnel.status, /^HTTP\/1\.1 200 /)
     tunnel.write('fallback')
     assert.equal(await tunnel.nextData(), 'fallback')
     assert.equal(upstream.requests.length, 1)
-    assert.equal(upstream.requests[0].target, 'example.com:443')
+    assert.equal(upstream.requests[0].target, target)
 
     const snap: PoolSnapshot = await waitFor(async () => {
       const current: PoolSnapshot = await worker!.request('pool.status')
@@ -444,7 +445,7 @@ test('bridge marks an unreachable upstream dead and fails over to the next ready
     assert.equal(dead?.status, 'dead')
     assert.match(dead?.note ?? '', /^bridge: /)
     assert.equal(snap.bridge.lastProxyKey, goodKey)
-    assert.equal(snap.bridge.lastTarget, 'example.com:443')
+    assert.equal(snap.bridge.lastTarget, target)
     assert.equal(snap.nextProxyKey, goodKey)
     const recent = snap.bridge.recentTunnels[0]
     assert.equal(recent?.failedOver, true)
@@ -501,6 +502,85 @@ test('bridge marks an unreachable upstream dead and fails over to the next ready
     await worker?.deactivate()
     fixture.cleanup()
     await upstream.close()
+  }
+})
+
+test('bridge keeps a proxy ready after a target-specific CONNECT 502', async () => {
+  const rejecting = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n')
+    })
+  })
+  await new Promise<void>((resolve) => rejecting.listen(0, '127.0.0.1', resolve))
+  const rejectAddress = rejecting.address()
+  const rejectPort = typeof rejectAddress === 'object' && rejectAddress ? rejectAddress.port : 0
+  const upstream = await startFakeHttpProxy()
+  const badKey = `127.0.0.1:${rejectPort}`
+  const goodKey = `127.0.0.1:${upstream.port}`
+  const fixture = makeFixture([badKey, goodKey])
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  try {
+    const mounted = await mountFor(fixture)
+    worker = mounted.worker
+    const snap: PoolSnapshot = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.bridge.listening, true)
+      return current
+    })
+
+    const first = await openBridgeTunnel(snap.bridge.url, '93.184.216.34:443')
+    assert.match(first.status, /^HTTP\/1\.1 200 /)
+    first.write('one')
+    assert.equal(await first.nextData(), 'one')
+    first.close()
+    await first.closed
+
+    const second = await openBridgeTunnel(snap.bridge.url, '93.184.216.35:443')
+    assert.match(second.status, /^HTTP\/1\.1 200 /)
+    second.write('two')
+    assert.equal(await second.nextData(), 'two')
+    second.close()
+    await second.closed
+
+    const after: PoolSnapshot = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.bridge.totalTunnels, 2)
+      return current
+    })
+    assert.equal(after.pool.dead, 0)
+    assert.equal(after.pool.ready, 2)
+    assert.equal(after.proxies.find((proxy) => proxy.key === badKey)?.status, 'new')
+    assert.equal(after.nextProxyKey, badKey)
+    assert.deepEqual(upstream.requests.map((request) => request.target), [
+      '93.184.216.34:443',
+      '93.184.216.35:443'
+    ])
+
+    // Failure on a third distinct target crosses the strike threshold and
+    // finally cools the proxy so the pool moves its sticky pin.
+    const third = await openBridgeTunnel(snap.bridge.url, '93.184.216.36:443')
+    assert.match(third.status, /^HTTP\/1\.1 200 /)
+    third.write('three')
+    assert.equal(await third.nextData(), 'three')
+    third.close()
+    await third.closed
+    const retired: PoolSnapshot = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.pool.dead, 1)
+      return current
+    })
+    assert.equal(retired.pool.ready, 1)
+    const deadBad = retired.proxies.find((proxy) => proxy.key === badKey)
+    assert.equal(deadBad?.status, 'dead')
+    assert.match(deadBad?.note ?? '', /upstream CONNECT 502/)
+    assert.equal(retired.nextProxyKey, goodKey)
+    assert.equal(retired.bridge.lastProxyKey, goodKey)
+    assert.equal(mounted.host.callsOf('notifications.show').length, 1)
+  } finally {
+    await worker?.deactivate()
+    fixture.cleanup()
+    await upstream.close()
+    await new Promise<void>((resolve) => rejecting.close(() => resolve()))
   }
 })
 
@@ -627,6 +707,55 @@ test('Scan TCP marks a listening proxy ok and a closed one dead', async () => {
     await worker?.deactivate()
     fixture.cleanup()
     await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('Scan TCP retries a transient refusal before marking a proxy dead', async () => {
+  const live = net.createServer((socket) => socket.end())
+  await new Promise<void>((resolve) => live.listen(0, '127.0.0.1', resolve))
+  const liveAddress = live.address()
+  const livePort = typeof liveAddress === 'object' && liveAddress ? liveAddress.port : 0
+
+  const reserved = net.createServer((socket) => socket.end())
+  await new Promise<void>((resolve) => reserved.listen(0, '127.0.0.1', resolve))
+  const reservedAddress = reserved.address()
+  const flakyPort =
+    typeof reservedAddress === 'object' && reservedAddress ? reservedAddress.port : 0
+  await new Promise<void>((resolve) => reserved.close(() => resolve()))
+
+  const fixture = makeFixture([`127.0.0.1:${flakyPort}`, `127.0.0.1:${livePort}`])
+  let worker: Awaited<ReturnType<typeof mountWorker>> | null = null
+  let restarted: net.Server | null = null
+  try {
+    const mounted = await mountFor(fixture)
+    worker = mounted.worker
+    const started = await worker.request('pool.scan')
+    assert.equal(started.busy.scan, true)
+
+    // Let the first pass refuse the closed proxy, then bring it back before
+    // the gentler retry pass starts.
+    await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.lastJob?.done, 2)
+      return current
+    })
+    restarted = net.createServer((socket) => socket.end())
+    await new Promise<void>((resolve) => restarted!.listen(flakyPort, '127.0.0.1', () => resolve()))
+
+    const snap = await waitFor(async () => {
+      const current: PoolSnapshot = await worker!.request('pool.status')
+      assert.equal(current.busy.scan, false)
+      assert.equal(current.lastJob?.kind, 'scan')
+      return current
+    })
+    assert.match(snap.lastJob?.message ?? '', /TCP reachable 2\/2/)
+    assert.equal(snap.pool.ready, 2)
+    assert.equal(snap.pool.dead, 0)
+  } finally {
+    await worker?.deactivate()
+    fixture.cleanup()
+    if (restarted) await new Promise<void>((resolve) => restarted!.close(() => resolve()))
+    await new Promise<void>((resolve) => live.close(() => resolve()))
   }
 })
 

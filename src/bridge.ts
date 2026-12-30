@@ -45,6 +45,12 @@ export type BridgeTunnel = {
   active: boolean
 }
 
+export type ProxyFailureInfo = {
+  target: string
+  /** `proxy` means the upstream itself failed; `target` means it could not reach this one target. */
+  kind: 'proxy' | 'target'
+}
+
 export type BridgeOptions = {
   port: number
   host?: string
@@ -55,7 +61,7 @@ export type BridgeOptions = {
   resolveHost?: (host: string) => Promise<string[]>
   /** True for ports owned by any of this plugin's bridges (prevents self-proxy loops). */
   isBridgePort?: (port: number) => boolean
-  onProxyFailure: (proxyKey: string, note: string) => void
+  onProxyFailure: (proxyKey: string, note: string, info: ProxyFailureInfo) => void
   onAllocated: (allocation: BridgeAllocation) => void
   onTunnelEnd?: () => void
   onLog?: (message: string) => void
@@ -87,6 +93,27 @@ async function defaultResolveHost(host: string): Promise<string[]> {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+// HTTP/SOCKS proxies often answer CONNECT with 5xx, or stall the target
+// handshake, for one unreachable/blocked target while the proxy itself works
+// fine for every other destination. Only failures that prove the proxy or its
+// credentials are unusable should be treated as proxy-level failures.
+class TargetConnectError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TargetConnectError'
+  }
+}
+
+/** Runs a post-TCP proxy handshake step; transport/handshake errors are target-level. */
+async function readProxyStep<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
+  } catch (error) {
+    if (error instanceof TargetConnectError) throw error
+    throw new TargetConnectError(errorMessage(error))
+  }
 }
 
 function shortError(error: unknown): string {
@@ -348,10 +375,17 @@ async function connectThroughHttpProxy(
     socket.write(
       `CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\nProxy-Connection: Keep-Alive\r\n${auth}\r\n`
     )
-    const head = (await reader.readUntil(Buffer.from('\r\n\r\n'))).toString('latin1')
+    const head = (
+      await readProxyStep(() => reader.readUntil(Buffer.from('\r\n\r\n')))
+    ).toString('latin1')
     const status = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/i.exec(head)
-    if (!status) throw new Error('invalid upstream proxy reply')
-    if (status[1] !== '200') throw new Error(`upstream CONNECT ${status[1]}`)
+    if (!status) throw new TargetConnectError('invalid upstream proxy reply')
+    if (status[1] !== '200') {
+      const message = `upstream CONNECT ${status[1]}`
+      const code = Number(status[1])
+      if (code === 401 || code === 402 || code === 403 || code === 407) throw new Error(message)
+      throw new TargetConnectError(message)
+    }
     return { socket, leftover: reader.release() }
   } catch (error) {
     reader.release()
@@ -367,13 +401,19 @@ async function connectThroughSocks5(
   host: string,
   port: number
 ): Promise<{ socket: net.Socket; leftover: Buffer }> {
+  let address: Buffer
+  try {
+    address = encodeSocks5Address(host)
+  } catch (error) {
+    throw new TargetConnectError(errorMessage(error))
+  }
   const socket = await connectTcp(stripBrackets(url.hostname), Number(url.port || 1080), false)
   const reader = new SocketReader(socket)
   try {
     const methods = user || pass ? [0x00, 0x02] : [0x00]
     socket.write(Buffer.from([0x05, methods.length, ...methods]))
-    const greeting = await reader.readExact(2)
-    if (greeting[0] !== 0x05) throw new Error('invalid SOCKS5 reply')
+    const greeting = await readProxyStep(() => reader.readExact(2))
+    if (greeting[0] !== 0x05) throw new TargetConnectError('invalid SOCKS5 reply')
     if (greeting[1] === 0xff) throw new Error('SOCKS5 proxy rejected authentication methods')
     if (greeting[1] === 0x02) {
       const userBytes = Buffer.from(user, 'utf8')
@@ -387,24 +427,22 @@ async function connectThroughSocks5(
           passBytes
         ])
       )
-      const auth = await reader.readExact(2)
+      const auth = await readProxyStep(() => reader.readExact(2))
       if (auth[1] !== 0x00) throw new Error('SOCKS5 authentication failed')
     } else if (greeting[1] !== 0x00) {
       throw new Error('SOCKS5 proxy chose an unsupported auth method')
     }
 
-    const address = encodeSocks5Address(host)
     socket.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), address, portBytes(port)]))
-    const reply = await reader.readExact(4)
-    if (reply[0] !== 0x05 || reply[1] !== 0x00) {
-      throw new Error(`SOCKS5 CONNECT failed (${reply[1]})`)
-    }
-    if (reply[3] === 0x01) await reader.readExact(4 + 2)
-    else if (reply[3] === 0x04) await reader.readExact(16 + 2)
+    const reply = await readProxyStep(() => reader.readExact(4))
+    if (reply[0] !== 0x05) throw new TargetConnectError('invalid SOCKS5 reply')
+    if (reply[1] !== 0x00) throw new TargetConnectError(`SOCKS5 CONNECT failed (${reply[1]})`)
+    if (reply[3] === 0x01) await readProxyStep(() => reader.readExact(4 + 2))
+    else if (reply[3] === 0x04) await readProxyStep(() => reader.readExact(16 + 2))
     else if (reply[3] === 0x03) {
-      const length = await reader.readExact(1)
-      await reader.readExact(length[0] + 2)
-    } else throw new Error('invalid SOCKS5 bound address')
+      const length = await readProxyStep(() => reader.readExact(1))
+      await readProxyStep(() => reader.readExact(length[0] + 2))
+    } else throw new TargetConnectError('invalid SOCKS5 bound address')
     return { socket, leftover: reader.release() }
   } catch (error) {
     reader.release()
@@ -420,22 +458,22 @@ async function connectThroughSocks4(
   port: number,
   socks4a: boolean
 ): Promise<{ socket: net.Socket; leftover: Buffer }> {
+  const ipv4 = parseIpv4(host)
+  if (!ipv4 && !socks4a) throw new TargetConnectError('SOCKS4 requires an IPv4 target')
   const socket = await connectTcp(stripBrackets(url.hostname), Number(url.port || 1080), false)
   const reader = new SocketReader(socket)
   try {
-    const ipv4 = parseIpv4(host)
     const parts: Buffer[] = [Buffer.from([0x04, 0x01]), portBytes(port)]
     if (ipv4) {
       parts.push(ipv4)
     } else {
-      if (!socks4a) throw new Error('SOCKS4 requires an IPv4 target')
       parts.push(Buffer.from([0x00, 0x00, 0x00, 0x01]))
     }
     parts.push(Buffer.from(`${user}\0`, 'utf8'))
     if (!ipv4) parts.push(Buffer.from(`${host}\0`, 'utf8'))
     socket.write(Buffer.concat(parts))
-    const reply = await reader.readExact(8)
-    if (reply[1] !== 0x5a) throw new Error(`SOCKS4 CONNECT failed (${reply[1]})`)
+    const reply = await readProxyStep(() => reader.readExact(8))
+    if (reply[1] !== 0x5a) throw new TargetConnectError(`SOCKS4 CONNECT failed (${reply[1]})`)
     return { socket, leftover: reader.release() }
   } catch (error) {
     reader.release()
@@ -977,7 +1015,10 @@ export class PoolBridge {
         } catch (error) {
           lastError = shortError(error)
           failedProxies.push(chosen.key)
-          this.onProxyFailure(chosen.key, `bridge: ${lastError}`)
+          this.onProxyFailure(chosen.key, `bridge: ${lastError}`, {
+            target,
+            kind: error instanceof TargetConnectError ? 'target' : 'proxy'
+          })
           if (this.stopped) {
             sendProxyError(client, 503, 'Service Unavailable', 'bridge stopped')
             return

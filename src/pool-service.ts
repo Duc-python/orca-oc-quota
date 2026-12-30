@@ -19,7 +19,12 @@ import { classify, clean } from './ocp/classify'
 import { killAllProcesses, runProcess } from './ocp/process'
 import { findOpencode } from './ocp/opencode'
 import { mapLimit, probeConfig, proxyEnv } from './ocp/probe-utils'
-import { PoolBridge, type BridgeAllocation, type BridgeState } from './bridge'
+import {
+  PoolBridge,
+  type BridgeAllocation,
+  type BridgeState,
+  type ProxyFailureInfo
+} from './bridge'
 import { createBypassMatcher, DEFAULT_BYPASS_HOSTS, parseBypassPatterns } from './bypass'
 import {
   addProxyLines,
@@ -58,6 +63,11 @@ const AUTO_TURN_GRACE_MS = 1200
 const SNAPSHOT_PROXY_LIMIT = 20
 const PROXY_SEARCH_DEFAULT_LIMIT = 50
 const PROXY_SEARCH_MAX_LIMIT = 100
+// Per-target proxy failures (CONNECT 5xx, blocked-host handshake stalls) only
+// justify retiring a proxy after it fails several distinct destinations.
+const SOFT_FAILURE_WINDOW_MS = 120000
+const SOFT_FAILURE_TARGETS = 3
+const SOFT_FAILURE_MAX_ENTRIES = 500
 
 export type PoolServiceOptions = {
   configDir?: string
@@ -244,6 +254,7 @@ export class PoolService {
   private environmentView: EnvironmentView
   private exitCheckInFlight: Promise<PoolSnapshot> | null = null
   private lastNotifyAt = new Map<string, number>()
+  private softBridgeFailures = new Map<string, { at: number; targets: Set<string> }>()
   // File watching for proxies.txt / config.json / proxies.txt.off.
   private watchers: fs.FSWatcher[] = []
   private watchedDirsKey = ''
@@ -304,7 +315,7 @@ export class PoolService {
           shouldBypass: (host) => this.bypassMatcher(host),
           resolveHost: this.resolveHost,
           isBridgePort: (port) => this.isBridgePort(port),
-          onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
+          onProxyFailure: (proxyKey, note, info) => this.handleBridgeFailure(proxyKey, note, info),
           onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
           onTunnelEnd: () => this.handleTunnelEnd(),
           onLog: (message) => this.onLog?.(message)
@@ -342,8 +353,48 @@ export class PoolService {
     }
   }
 
-  private handleBridgeFailure(proxyKey: string, note: string): void {
+  private pruneSoftBridgeFailures(now: number, keepKey?: string): void {
+    for (const [key, value] of this.softBridgeFailures) {
+      if (now - value.at > SOFT_FAILURE_WINDOW_MS) this.softBridgeFailures.delete(key)
+    }
+    while (this.softBridgeFailures.size > SOFT_FAILURE_MAX_ENTRIES) {
+      let oldestKey: string | null = null
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [key, value] of this.softBridgeFailures) {
+        if (key !== keepKey && value.at < oldestAt) {
+          oldestAt = value.at
+          oldestKey = key
+        }
+      }
+      if (!oldestKey) break
+      this.softBridgeFailures.delete(oldestKey)
+    }
+  }
+
+  private handleBridgeFailure(proxyKey: string, note: string, info: ProxyFailureInfo): void {
     if (this.disposed) return
+    const now = Date.now()
+    if (info.kind === 'target') {
+      // A proxy answering CONNECT 502 for one blocked host (for example a
+      // Cloudflare challenge) is still healthy for everything else. Keep it
+      // sticky and only cool it after it fails several different targets.
+      let entry = this.softBridgeFailures.get(proxyKey)
+      if (!entry || now - entry.at > SOFT_FAILURE_WINDOW_MS) {
+        entry = { at: now, targets: new Set() }
+        this.softBridgeFailures.set(proxyKey, entry)
+      }
+      entry.targets.add(info.target)
+      if (entry.targets.size < SOFT_FAILURE_TARGETS) {
+        if (this.softBridgeFailures.size > SOFT_FAILURE_MAX_ENTRIES) {
+          this.pruneSoftBridgeFailures(now, proxyKey)
+        }
+        return
+      }
+      this.softBridgeFailures.delete(proxyKey)
+      this.pruneSoftBridgeFailures(now)
+    } else {
+      this.softBridgeFailures.delete(proxyKey)
+    }
     // Let the next attempt pick a fresh proxy instead of retrying this one.
     if (this.bridgeProxyKey === proxyKey) this.bridgeProxyKey = null
     this.maybeNotify(
@@ -606,14 +657,24 @@ export class PoolService {
     if (!count) return { proxy: null, error: cache.error ?? 'proxy list is empty' }
 
     const now = Date.now()
-    if (this.bridgeProxyKey && !exclude?.has(this.bridgeProxyKey)) {
+    const start = ((Math.trunc(this.cursorValue ?? 0) % count) + count) % count
+    if (this.bridgeProxyKey) {
       const sticky = cache.proxies.find((entry) => entry.key === this.bridgeProxyKey)
       if (sticky && !isCooling(cache.state.entries[sticky.key], now)) {
-        return { proxy: sticky, error: null }
+        if (!exclude?.has(sticky.key)) return { proxy: sticky, error: null }
+        // The sticky proxy is still healthy; it only failed this one target.
+        // Use a temporary fallback for this connection without moving the pin.
+        for (let offset = 0; offset < count; offset++) {
+          const index = (start + offset) % count
+          const proxy = cache.proxies[index]
+          if (exclude?.has(proxy.key)) continue
+          if (isCooling(cache.state.entries[proxy.key], now)) continue
+          return { proxy, error: null }
+        }
+        return { proxy: null, error: 'no proxy ready (all cooling)' }
       }
     }
 
-    const start = ((Math.trunc(this.cursorValue ?? 0) % count) + count) % count
     for (let offset = 0; offset < count; offset++) {
       const index = (start + offset) % count
       const proxy = cache.proxies[index]
@@ -1229,13 +1290,21 @@ export class PoolService {
         const total = current.proxies.length
         if (!total) return { proxy: null, error: current.error ?? 'proxy list is empty' }
         const time = Date.now()
-        if (!exclude?.has(pinned.key)) {
-          const found = current.proxies.find((proxy) => proxy.key === pinned.key)
-          if (found && !isCooling(current.state.entries[found.key], time)) {
-            return { proxy: found, error: null }
-          }
-        }
         const start = ((Math.trunc(this.tabCursorValue ?? 0) % total) + total) % total
+        const found = current.proxies.find((proxy) => proxy.key === pinned.key)
+        if (found && !isCooling(current.state.entries[found.key], time)) {
+          if (!exclude?.has(found.key)) return { proxy: found, error: null }
+          // Temporary fallback for a target-specific failure; keep this tab
+          // pinned to its dedicated proxy.
+          for (let offset = 0; offset < total; offset++) {
+            const index = (start + offset) % total
+            const candidate = current.proxies[index]
+            if (exclude?.has(candidate.key)) continue
+            if (isCooling(current.state.entries[candidate.key], time)) continue
+            return { proxy: candidate, error: null }
+          }
+          return { proxy: null, error: 'no proxy ready (all cooling)' }
+        }
         for (let offset = 0; offset < total; offset++) {
           const index = (start + offset) % total
           const candidate = current.proxies[index]
@@ -1251,7 +1320,7 @@ export class PoolService {
       shouldBypass: (host) => this.bypassMatcher(host),
       resolveHost: this.resolveHost,
       isBridgePort: (port) => this.isBridgePort(port),
-      onProxyFailure: (proxyKey, note) => this.handleBridgeFailure(proxyKey, note),
+      onProxyFailure: (proxyKey, note, info) => this.handleBridgeFailure(proxyKey, note, info),
       onAllocated: (allocation) => this.handleBridgeAllocation(allocation),
       onTunnelEnd: () => this.handleTunnelEnd(),
       onLog: (message) => this.onLog?.(message)
@@ -1333,11 +1402,15 @@ export class PoolService {
       let done = 0
       let aliveCount = 0
       let deadCount = 0
-      const results = await mapLimit(
+      // Sweep with bounded concurrency, then give failures a second, gentler
+      // pass before marking them dead. Bursting 50 TCP connects at once can
+      // transiently refuse healthy proxies and otherwise poisons them for the
+      // whole dead cooldown.
+      const firstPass = await mapLimit(
         proxies,
-        Math.min(50, proxies.length),
+        Math.min(30, proxies.length),
         async (proxy) => {
-          const alive = await proxyAlive(proxy, 2500)
+          const alive = await proxyAlive(proxy, 3000)
           done++
           if (alive) aliveCount++
           else deadCount++
@@ -1349,6 +1422,33 @@ export class PoolService {
           return { proxy, alive }
         }
       )
+      const finalAlive = new Map(firstPass.map((entry) => [entry.proxy.key, entry.alive]))
+      const failedFirst = firstPass.filter((entry) => !entry.alive).map((entry) => entry.proxy)
+      if (failedFirst.length > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 300)
+          timer.unref?.()
+        })
+        const retried = await mapLimit(failedFirst, Math.min(10, failedFirst.length), async (proxy) => ({
+          proxy,
+          alive: await proxyAlive(proxy, 5000)
+        }))
+        for (const entry of retried) finalAlive.set(entry.proxy.key, entry.alive)
+        aliveCount = 0
+        deadCount = 0
+        for (const proxy of proxies) {
+          if (finalAlive.get(proxy.key)) aliveCount++
+          else deadCount++
+        }
+        if (this.lastJob && this.lastJob.kind === 'scan') {
+          this.lastJob.ok = aliveCount
+          this.lastJob.dead = deadCount
+        }
+      }
+      const results = proxies.map((proxy) => ({
+        proxy,
+        alive: Boolean(finalAlive.get(proxy.key))
+      }))
 
       await this.updateState((state, config) => {
         for (const { proxy, alive } of results) {
