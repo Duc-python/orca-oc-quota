@@ -28,6 +28,23 @@ type CliLaunchPayload = {
   error?: { code?: string; message?: string }
 }
 
+type CliSendPayload = {
+  ok?: boolean
+  result?: {
+    status?: string
+    code?: string
+    message?: string
+    receipt?: { requestId?: string; orcaSessionId?: string; delivery?: string }
+  }
+  error?: { code?: string; message?: string }
+}
+
+export type AgentSendResult = {
+  requestId: string
+  orcaSessionId: string
+  delivery: string
+}
+
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 45000
 
@@ -93,6 +110,10 @@ export function cliWorktreeSelector(workspaceId: string): string {
   return `id:${id}`
 }
 
+export function buildAgentSendArgs(orcaSessionId: string, text: string): string[] {
+  return ['agent', 'send', orcaSessionId, text, '--json']
+}
+
 export function buildAgentLaunchArgs(agent: string, workspaceId: string): string[] {
   return [
     'agent',
@@ -108,12 +129,12 @@ export function buildAgentLaunchArgs(agent: string, workspaceId: string): string
   ]
 }
 
-function readJsonPayload(text: string): CliLaunchPayload | null {
+function readJsonPayload<T extends object>(text: string): T | null {
   const trimmed = text.trim()
   if (!trimmed) return null
   try {
     const parsed: unknown = JSON.parse(trimmed)
-    return parsed && typeof parsed === 'object' ? (parsed as CliLaunchPayload) : null
+    return parsed && typeof parsed === 'object' ? (parsed as T) : null
   } catch {
     const start = trimmed.indexOf('{')
     if (start < 0) return null
@@ -121,7 +142,7 @@ function readJsonPayload(text: string): CliLaunchPayload | null {
     if (end <= start) return null
     try {
       const parsed: unknown = JSON.parse(trimmed.slice(start, end + 1))
-      return parsed && typeof parsed === 'object' ? (parsed as CliLaunchPayload) : null
+      return parsed && typeof parsed === 'object' ? (parsed as T) : null
     } catch {
       return null
     }
@@ -129,7 +150,7 @@ function readJsonPayload(text: string): CliLaunchPayload | null {
 }
 
 export function parseAgentLaunchOutput(stdout: string): ChatLaunchResult {
-  const payload = readJsonPayload(stdout)
+  const payload = readJsonPayload<CliLaunchPayload>(stdout)
   if (!payload) {
     throw new Error('Orca CLI returned no readable launch result.')
   }
@@ -235,7 +256,7 @@ export function launchAgentChat(input: {
         }
         finish(null, result)
       } catch (error) {
-        const payload = readJsonPayload(stdout)
+        const payload = readJsonPayload<CliLaunchPayload>(stdout)
         const detail = payload?.error?.message?.trim() || stderr.trim() || stdout.trim()
         const message = error instanceof Error ? error.message : String(error)
         if (code !== 0 && !payload) {
@@ -243,6 +264,113 @@ export function launchAgentChat(input: {
           return
         }
         finish(error instanceof Error ? error : new Error(message))
+      }
+    })
+  })
+}
+
+export function parseAgentSendOutput(stdout: string): AgentSendResult {
+  const payload = readJsonPayload<CliSendPayload>(stdout)
+  if (!payload) {
+    throw new Error('Orca CLI returned no readable send result.')
+  }
+  if (payload.ok === false || payload.error) {
+    throw new Error(payload.error?.message?.trim() || 'Orca could not send the message.')
+  }
+  const result = payload.result
+  if (result?.status === 'refused') {
+    throw new Error(result.message?.trim() || 'Orca refused to send the message.')
+  }
+  if (result?.status !== 'accepted') {
+    throw new Error(
+      `Orca CLI returned an unexpected send result${result?.status ? ` (${result.status})` : ''}.`
+    )
+  }
+  return {
+    requestId: result.receipt?.requestId?.trim() ?? '',
+    orcaSessionId: result.receipt?.orcaSessionId?.trim() ?? '',
+    delivery: result.receipt?.delivery?.trim() ?? ''
+  }
+}
+
+/** Sends a chat message by Orca session id (used to resume after quota rotation). */
+export function sendAgentMessage(input: {
+  sessionId: string
+  text: string
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+}): Promise<AgentSendResult> {
+  const env = input.env ?? process.env
+  const cli = resolveOrcaCli(env)
+  if (!cli) {
+    return Promise.reject(
+      new Error(
+        'The Orca CLI ("orca") was not found on PATH. Install Orca\'s CLI or set OCP_ORCA_CLI to its executable.'
+      )
+    )
+  }
+  const args = [...cli.prefixArgs, ...buildAgentSendArgs(input.sessionId, input.text)]
+  const timeoutMs = input.timeoutMs ?? 20000
+  return new Promise((resolve, reject) => {
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const child = spawn(cli.command, args, {
+      env: cliEnv(env),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    })
+    const finish = (error: Error | null, result?: AgentSendResult): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      if (error) reject(error)
+      else resolve(result!)
+    }
+    const kill = (): void => {
+      try {
+        child.kill()
+      } catch {
+        // already exited
+      }
+    }
+    timer = setTimeout(() => {
+      kill()
+      finish(new Error(`Orca CLI timed out after ${Math.round(timeoutMs / 1000)}s sending the message.`))
+    }, timeoutMs)
+    timer.unref?.()
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < MAX_OUTPUT_BYTES) stdout += chunk.toString('utf8')
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < MAX_OUTPUT_BYTES) stderr += chunk.toString('utf8')
+    })
+    child.on('error', (error) => {
+      finish(new Error(`Could not run the Orca CLI (${cli.command}): ${error.message}`))
+    })
+    child.on('close', (code, signal) => {
+      if (settled) return
+      if (signal) {
+        finish(new Error(`Orca CLI was stopped by ${signal} before sending the message.`))
+        return
+      }
+      try {
+        const result = parseAgentSendOutput(stdout)
+        if (code !== 0) {
+          finish(new Error(`Orca CLI exited with code ${code}.`))
+          return
+        }
+        finish(null, result)
+      } catch (error) {
+        const payload = readJsonPayload<CliSendPayload>(stdout)
+        const detail =
+          payload?.error?.message?.trim() ||
+          payload?.result?.message?.trim() ||
+          stderr.trim() ||
+          stdout.trim()
+        const message = error instanceof Error ? error.message : String(error)
+        finish(new Error(`${message}${detail && !message.includes(detail) ? ` ${detail.slice(0, 300)}` : ''}`))
       }
     })
   })

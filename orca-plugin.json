@@ -149,6 +149,13 @@
         "description": "Show a desktop notification when the bridge marks a proxy dead and fails over to the next ready proxy.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "autoContinueOnQuota",
+        "title": "Auto-continue chat after quota rotation",
+        "description": "When OpenCode reports a quota or rate limit and the Chat UI proxy rotates, send a continuation message to the interrupted chat so it keeps working without a manual retry.",
+        "type": "boolean",
+        "default": true
       }
     ]
   },

@@ -4,10 +4,13 @@ import path from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
   buildAgentLaunchArgs,
+  buildAgentSendArgs,
   cliWorktreeSelector,
   launchAgentChat,
   parseAgentLaunchOutput,
-  resolveOrcaCli
+  parseAgentSendOutput,
+  resolveOrcaCli,
+  sendAgentMessage
 } from './chat-launch'
 
 const FAKE_CLI = `
@@ -41,6 +44,30 @@ if (mode === 'terminal') {
   }));
   process.exit(0);
 }
+if (mode === 'send-ok') {
+  process.stdout.write(JSON.stringify({
+    id: 'local', ok: true,
+    result: {
+      status: 'accepted',
+      receipt: { requestId: 'req-1', orcaSessionId: 'orca-123', delivery: 'handed_to_agent' }
+    }
+  }));
+  process.exit(0);
+}
+if (mode === 'send-refused') {
+  process.stdout.write(JSON.stringify({
+    id: 'local', ok: true,
+    result: { status: 'refused', code: 'refused', message: 'terminal agents are refused' }
+  }));
+  process.exit(0);
+}
+if (mode === 'send-error') {
+  process.stdout.write(JSON.stringify({
+    id: 'local', ok: false,
+    error: { code: 'action_failed', message: 'session not found' }
+  }));
+  process.exit(1);
+}
 process.stdout.write(JSON.stringify({
   id: 'local', ok: true,
   result: {
@@ -62,6 +89,70 @@ function installFakeCli(): { dir: string; script: string; cleanup: () => void } 
     cleanup: () => fs.rmSync(dir, { recursive: true, force: true })
   }
 }
+
+test('sendAgentMessage runs Orca agent send and parses acceptance or refusal', async () => {
+  const fake = installFakeCli()
+  const argsFile = path.join(fake.dir, 'send-args.json')
+  try {
+    assert.deepEqual(buildAgentSendArgs('orca-123', 'Continue now'), [
+      'agent',
+      'send',
+      'orca-123',
+      'Continue now',
+      '--json'
+    ])
+    const baseEnv = {
+      ...process.env,
+      OCP_ORCA_CLI: fake.script,
+      FAKE_ORCA_ARGS: argsFile,
+      ELECTRON_RUN_AS_NODE: '1'
+    }
+    const result = await sendAgentMessage({
+      sessionId: 'orca-123',
+      text: 'Continue now',
+      env: { ...baseEnv, FAKE_ORCA_MODE: 'send-ok' }
+    })
+    assert.deepEqual(result, {
+      requestId: 'req-1',
+      orcaSessionId: 'orca-123',
+      delivery: 'handed_to_agent'
+    })
+    const seen = JSON.parse(fs.readFileSync(argsFile, 'utf8')) as {
+      args: string[]
+      electronRunAsNode: string | null
+    }
+    assert.deepEqual(seen.args, ['agent', 'send', 'orca-123', 'Continue now', '--json'])
+    assert.equal(seen.electronRunAsNode, null)
+
+    await assert.rejects(
+      () =>
+        sendAgentMessage({
+          sessionId: 'orca-123',
+          text: 'Continue now',
+          env: { ...baseEnv, FAKE_ORCA_MODE: 'send-refused' }
+        }),
+      /terminal agents are refused/
+    )
+    await assert.rejects(
+      () =>
+        sendAgentMessage({
+          sessionId: 'orca-123',
+          text: 'Continue now',
+          env: { ...baseEnv, FAKE_ORCA_MODE: 'send-error' }
+        }),
+      /session not found/
+    )
+    assert.deepEqual(
+      parseAgentSendOutput(
+        JSON.stringify({ ok: true, result: { status: 'accepted', receipt: {} } })
+      ),
+      { requestId: '', orcaSessionId: '', delivery: '' }
+    )
+    assert.throws(() => parseAgentSendOutput('garbage'), /no readable send result/)
+  } finally {
+    fake.cleanup()
+  }
+})
 
 test('resolveOrcaCli honours OCP_ORCA_CLI and searches PATH for the orca binary', () => {
   const fake = installFakeCli()

@@ -2,9 +2,10 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { PoolService } from './pool-service'
+import { PoolService, lookupOrcaSessionByNativeId } from './pool-service'
 import type { PoolSnapshot, ProxySearchAnswer } from './types'
 import { openBridgeTunnel, startFakeHttpProxy, startRelayingHttpProxy, unusedPort } from './test-utils'
 
@@ -17,6 +18,10 @@ process.env.OCP_ORCA_RUNTIME_FILE = path.join(
 process.env.OCP_OPENCODE_LOG_FILE = path.join(
   os.tmpdir(),
   `ocp-worker-test-missing-opencode-log-${process.pid}.log`
+)
+process.env.OCP_ORCA_SESSION_DB = path.join(
+  os.tmpdir(),
+  `ocp-worker-test-missing-session-db-${process.pid}.sqlite`
 )
 
 type Fixture = {
@@ -773,11 +778,17 @@ test('OpenCode quota-limit log marks the sticky proxy limited, rotates and skips
   const logFile = path.join(fixture.dir, 'opencode.log')
   fs.writeFileSync(logFile, '')
   const logs: string[] = []
+  const continues: { orcaSessionId: string; nativeSessionId: string; text: string }[] = []
+  const orcaSessionId = '11111111-1111-4111-8111-111111111111'
   const service = new PoolService({
     configDir: fixture.dir,
     bridgePort: 0,
     opencodeLogFile: logFile,
     quotaLogPollMs: 25,
+    sendQuotaContinue: async (input) => {
+      continues.push(input)
+    },
+    quotaContinueDelayMs: 0,
     onLog: (message) => logs.push(message)
   })
   try {
@@ -794,6 +805,11 @@ test('OpenCode quota-limit log marks the sticky proxy limited, rotates and skips
       assert.equal(service.snapshot().nextProxyKey, keyA)
     })
 
+    service.handleAgentStatus({
+      state: 'working',
+      paneKey: `structured-agent-session-${orcaSessionId}:645edfd5-ffce-49d0-ac68-3682bd34991a`,
+      sessionId: 'ses_test'
+    })
     const ts = new Date().toISOString()
     fs.appendFileSync(
       logFile,
@@ -803,6 +819,7 @@ test('OpenCode quota-limit log marks the sticky proxy limited, rotates and skips
       const current = service.snapshot()
       assert.equal(current.pool.limited, 1)
       assert.equal(current.nextProxyKey, keyB)
+      assert.equal(continues.length, 1)
       return current
     })
     const limited = after.proxies.find((proxy) => proxy.key === keyA)
@@ -811,8 +828,12 @@ test('OpenCode quota-limit log marks the sticky proxy limited, rotates and skips
     assert.equal(limited?.note, 'quota: free limit')
     assert.equal(after.pool.ready, 1)
     await tunnel.closed
+    assert.equal(continues[0]?.orcaSessionId, orcaSessionId)
+    assert.equal(continues[0]?.nativeSessionId, 'ses_test')
+    assert.match(continues[0]?.text ?? '', /^Continue from where you were interrupted/)
     assert.ok(logs.some((line) => /quota limit reached/.test(line) && line.includes(keyA)))
     assert.ok(logs.some((line) => line.includes(`rotated to ${keyB}`)))
+    assert.ok(logs.some((line) => line.includes(`auto-continue sent for chat ${orcaSessionId}`)))
 
     // New traffic uses the new sticky proxy. A delayed duplicate error line
     // from the same burst must not also mark the replacement proxy limited.
@@ -831,6 +852,16 @@ test('OpenCode quota-limit log marks the sticky proxy limited, rotates and skips
     assert.equal(stable.pool.ready, 1)
     assert.equal(stable.nextProxyKey, keyB)
     assert.equal(stable.proxies.find((proxy) => proxy.key === keyB)?.status, 'new')
+    assert.equal(continues.length, 1)
+
+    // A duplicate line for the same failed session within the burst window is
+    // ignored completely and never resends the continuation.
+    fs.appendFileSync(
+      logFile,
+      `timestamp=${new Date(Date.parse(ts) + 500).toISOString()} level=ERROR run=dup message="Failed to drain Session" cause="AI.Error: Free usage limit reached" role=server sessionID=ses_test\n`
+    )
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.equal(continues.length, 1)
     second.close()
     await second.closed
 
@@ -851,6 +882,39 @@ test('OpenCode quota-limit log marks the sticky proxy limited, rotates and skips
     fixture.cleanup()
     await upstreamA.close()
     await upstreamB.close()
+  }
+})
+
+test('lookupOrcaSessionByNativeId maps live and past OpenCode session ids to Orca chats', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ocp-session-db-'))
+  const dbFile = path.join(dir, 'agent-session-domain.db')
+  const liveOrcaId = '22222222-2222-4222-8222-222222222222'
+  const pastOrcaId = '33333333-3333-4333-8333-333333333333'
+  const db = new DatabaseSync(dbFile)
+  try {
+    db.exec(
+      'CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL, adopted_native_id TEXT)'
+    )
+    db.exec(
+      'CREATE TABLE agent_session_past_conversations (session_id TEXT NOT NULL, provider TEXT NOT NULL, native_id TEXT NOT NULL)'
+    )
+    const insert = db.prepare(
+      'INSERT INTO agent_session_records (session_id, record_json, adopted_native_id) VALUES (?, ?, ?)'
+    )
+    insert.run(liveOrcaId, '{}', 'ses_live_native')
+    const insertPast = db.prepare(
+      'INSERT INTO agent_session_past_conversations (session_id, provider, native_id) VALUES (?, ?, ?)'
+    )
+    insertPast.run(pastOrcaId, 'opencode', 'ses_past_native')
+  } finally {
+    db.close()
+  }
+  try {
+    assert.equal(await lookupOrcaSessionByNativeId(dbFile, 'ses_live_native'), liveOrcaId)
+    assert.equal(await lookupOrcaSessionByNativeId(dbFile, 'ses_past_native'), pastOrcaId)
+    assert.equal(await lookupOrcaSessionByNativeId(dbFile, 'ses_missing'), null)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 

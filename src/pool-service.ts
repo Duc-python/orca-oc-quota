@@ -25,6 +25,7 @@ import {
   type BridgeState,
   type ProxyFailureInfo
 } from './bridge'
+import { sendAgentMessage } from './chat-launch'
 import { createBypassMatcher, DEFAULT_BYPASS_HOSTS, parseBypassPatterns } from './bypass'
 import {
   addProxyLines,
@@ -69,11 +70,26 @@ const SOFT_FAILURE_WINDOW_MS = 120000
 const SOFT_FAILURE_TARGETS = 3
 const SOFT_FAILURE_MAX_ENTRIES = 500
 const QUOTA_ERROR_DEDUPE_MS = 5000
+const QUOTA_BURST_MS = 5000
 const QUOTA_ATTRIBUTION_WINDOW_MS = 180000
 const QUOTA_LOG_POLL_MS = 1000
 const QUOTA_LOG_CHUNK_BYTES = 262144
 const QUOTA_LOG_READ_BUDGET_BYTES = 2097152
+const QUOTA_CONTINUE_DELAY_MS = 750
+const QUOTA_CONTINUE_MAX_ATTEMPTS = 4
+const QUOTA_CONTINUE_WINDOW_MS = 10 * 60_000
+const QUOTA_CONTINUE_MESSAGE =
+  'Continue from where you were interrupted by the proxy quota limit. The proxy has been rotated; do not repeat already completed work.'
 const PROXY_ACTIVITY_LIMIT = 500
+const SESSION_MAP_LIMIT = 500
+const ORCA_SESSION_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+type QuotaContinueInput = {
+  orcaSessionId: string
+  nativeSessionId: string
+  text: string
+}
 
 export type PoolServiceOptions = {
   configDir?: string
@@ -87,12 +103,20 @@ export type PoolServiceOptions = {
   autoScanMinutes?: number
   notifyOnFailover?: boolean
   useEnvironment?: boolean
+  autoContinueOnQuota?: boolean
   exitCheckTarget?: ExitCheckTarget
   /** Test hook for local-hostname bypass detection; defaults to DNS lookup. */
   resolveHost?: (host: string) => Promise<string[]>
   /** OpenCode server log watched for automatic quota-limit handling. */
   opencodeLogFile?: string
   quotaLogPollMs?: number
+  /** Orca's agent-session DB, used to map OpenCode session ids to Orca chats. */
+  orcaSessionDbFile?: string
+  resolveOrcaSession?: (
+    nativeSessionId: string
+  ) => Promise<string | null> | string | null
+  sendQuotaContinue?: (input: QuotaContinueInput) => Promise<unknown> | unknown
+  quotaContinueDelayMs?: number
   onLog?: (message: string) => void
   onNotify?: (title: string, body: string) => void
 }
@@ -140,6 +164,153 @@ function parseLogTimestamp(line: string): number | null {
   if (!match) return null
   const parsed = Date.parse(match[1])
   return Number.isFinite(parsed) ? parsed : null
+}
+
+function parseLogSessionId(line: string): string {
+  const match = /(?:^|\s)sessionID=(\S+)/.exec(line)
+  return match ? match[1].slice(0, 200) : ''
+}
+
+function orcaSessionIdFromPaneKey(paneKey: string): string | null {
+  const prefix = 'structured-agent-session-'
+  if (!paneKey.startsWith(prefix)) return null
+  const id = paneKey.slice(prefix.length).split(':')[0]?.trim() ?? ''
+  return ORCA_SESSION_ID_RE.test(id) ? id : null
+}
+
+function shortSessionId(id: string): string {
+  const clean = id.trim()
+  return clean.length > 18 ? `${clean.slice(0, 18)}…` : clean
+}
+
+function defaultOrcaSessionDbFile(): string {
+  const override = String(process.env.OCP_ORCA_SESSION_DB ?? '').trim()
+  if (override) return path.resolve(override)
+  const candidates: string[] = []
+  if (process.platform === 'win32') {
+    const appData = String(process.env.APPDATA ?? '').trim()
+    if (appData) {
+      candidates.push(
+        path.join(appData, 'orca', 'agent-session-domain.db'),
+        path.join(appData, 'Orca', 'agent-session-domain.db')
+      )
+    }
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      path.join(os.homedir(), 'Library', 'Application Support', 'orca', 'agent-session-domain.db'),
+      path.join(os.homedir(), 'Library', 'Application Support', 'Orca', 'agent-session-domain.db')
+    )
+  } else {
+    const configDir =
+      String(process.env.XDG_CONFIG_HOME ?? '').trim() || path.join(os.homedir(), '.config')
+    candidates.push(
+      path.join(configDir, 'orca', 'agent-session-domain.db'),
+      path.join(configDir, 'Orca', 'agent-session-domain.db')
+    )
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate
+    } catch {
+      // try the next location
+    }
+  }
+  return candidates[0] ?? ''
+}
+
+type SqliteStatement = { get: (...params: unknown[]) => unknown }
+type SqliteDatabase = {
+  prepare: (sql: string) => SqliteStatement
+  close: () => void
+}
+type SqliteModule = {
+  DatabaseSync?: new (file: string, options?: Record<string, unknown>) => SqliteDatabase
+}
+
+let sqliteLoadPromise: Promise<SqliteModule[]> | null = null
+
+async function loadSqliteModules(): Promise<SqliteModule[]> {
+  if (!sqliteLoadPromise) {
+    sqliteLoadPromise = (async () => {
+      const modules: SqliteModule[] = []
+      for (const specifier of ['node:sqlite', 'bun:sqlite']) {
+        try {
+          const mod = (await import(specifier)) as SqliteModule
+          if (mod?.DatabaseSync) modules.push(mod)
+        } catch {
+          // runtime does not provide this sqlite module
+        }
+      }
+      return modules
+    })()
+  }
+  return sqliteLoadPromise
+}
+
+export async function lookupOrcaSessionByNativeId(
+  dbFile: string,
+  nativeSessionId: string
+): Promise<string | null> {
+  const native = nativeSessionId.trim()
+  if (!native || !dbFile) return null
+  try {
+    if (!fs.statSync(dbFile).isFile()) return null
+  } catch {
+    return null
+  }
+  const modules = await loadSqliteModules()
+  const queries = [
+    'SELECT session_id FROM agent_session_records WHERE adopted_native_id = ? LIMIT 1',
+    'SELECT session_id FROM agent_session_past_conversations WHERE native_id = ? ORDER BY rowid DESC LIMIT 1'
+  ]
+  for (let moduleIndex = 0; moduleIndex < modules.length; moduleIndex++) {
+    const mod = modules[moduleIndex]
+    let db: SqliteDatabase | null = null
+    let opened = false
+    try {
+      const DatabaseSync = mod.DatabaseSync!
+      const openOptions =
+        moduleIndex === 0
+          ? [{ readOnly: true }, { readonly: true }]
+          : [{ readonly: true }, { readOnly: true }]
+      let lastError: unknown = null
+      for (const options of openOptions) {
+        try {
+          db = new DatabaseSync(dbFile, options)
+          lastError = null
+          break
+        } catch (error) {
+          lastError = error
+        }
+      }
+      if (lastError || !db) throw lastError ?? new Error('could not open session database')
+      opened = true
+      for (const sql of queries) {
+        try {
+          const row = db.prepare(sql).get(native)
+          const candidate =
+            row && typeof row === 'object' && 'session_id' in row
+              ? (row as { session_id?: unknown }).session_id
+              : null
+          if (typeof candidate === 'string' && ORCA_SESSION_ID_RE.test(candidate.trim())) {
+            return candidate.trim()
+          }
+        } catch {
+          // table or generated column missing in an older Orca schema
+        }
+      }
+    } catch {
+      // try the next sqlite implementation
+    } finally {
+      try {
+        db?.close()
+      } catch {
+        // best effort
+      }
+    }
+    if (opened) return null
+  }
+  return null
 }
 
 function isServerQuotaLogLine(rawLine: string): boolean {
@@ -247,6 +418,7 @@ export class PoolService {
   private autoRotateMinutes: number
   private autoScanMinutes: number
   private notifyOnFailover: boolean
+  private autoContinueOnQuota: boolean
   private readonly resolveHost?: (host: string) => Promise<string[]>
   private exitCheckTarget: ExitCheckTarget
   private readonly onLog?: (message: string) => void
@@ -299,10 +471,19 @@ export class PoolService {
   private quotaLogOffset: number | null = null
   private quotaLogPartial = ''
   private quotaLogBusy = false
-  private lastQuotaErrorAt = 0
+  private quotaBurstUntil = 0
+  private quotaBurstProxyKey: string | null = null
   private quotaSuppressUntil = 0
   private quotaChain: Promise<void> = Promise.resolve()
   private rotatingSticky = false
+  private orcaSessionDbFile: string
+  private quotaContinueDelayMs: number
+  private readonly resolveOrcaSessionOption?: PoolServiceOptions['resolveOrcaSession']
+  private readonly sendQuotaContinueOption?: PoolServiceOptions['sendQuotaContinue']
+  private nativeSessionToOrca = new Map<string, string>()
+  private lastQuotaErrorBySession = new Map<string, number>()
+  private autoContinueAttempts = new Map<string, number[]>()
+  private pendingAutoContinue = new Set<string>()
   // File watching for proxies.txt / config.json / proxies.txt.off.
   private watchers: fs.FSWatcher[] = []
   private watchedDirsKey = ''
@@ -324,6 +505,15 @@ export class PoolService {
     this.autoRotateMinutes = normalizeAutoRotateMinutes(options.autoRotateMinutes)
     this.autoScanMinutes = normalizeAutoScanMinutes(options.autoScanMinutes)
     this.notifyOnFailover = options.notifyOnFailover !== false
+    this.autoContinueOnQuota = options.autoContinueOnQuota !== false
+    this.orcaSessionDbFile =
+      String(options.orcaSessionDbFile ?? '').trim() || defaultOrcaSessionDbFile()
+    this.resolveOrcaSessionOption = options.resolveOrcaSession
+    this.sendQuotaContinueOption = options.sendQuotaContinue
+    const continueDelay = Number(options.quotaContinueDelayMs ?? QUOTA_CONTINUE_DELAY_MS)
+    this.quotaContinueDelayMs = Number.isFinite(continueDelay)
+      ? Math.max(0, Math.trunc(continueDelay))
+      : QUOTA_CONTINUE_DELAY_MS
     this.resolveHost = options.resolveHost
     const useEnvironment = options.useEnvironment !== false
     this.environmentView = {
@@ -553,20 +743,25 @@ export class PoolService {
     for (const raw of lines) {
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
       if (!line || !isServerQuotaLogLine(line)) continue
-      this.enqueueQuotaLimit(parseLogTimestamp(line) ?? Date.now())
+      this.enqueueQuotaLimit(parseLogTimestamp(line) ?? Date.now(), parseLogSessionId(line))
     }
   }
 
-  private enqueueQuotaLimit(errorAt: number): void {
+  private enqueueQuotaLimit(errorAt: number, nativeSessionId: string): void {
     // Probe runs its own isolated OpenCode processes and classifies each one;
     // its log lines must never be attributed to the main Chat UI sticky proxy.
     if (this.busy.probe || Date.now() < this.quotaSuppressUntil) return
-    if (this.lastQuotaErrorAt && Math.abs(errorAt - this.lastQuotaErrorAt) < QUOTA_ERROR_DEDUPE_MS) {
-      return
+    const key = nativeSessionId || '__global__'
+    const now = Date.now()
+    const previous = this.lastQuotaErrorBySession.get(key)
+    if (previous !== undefined && now - previous < QUOTA_ERROR_DEDUPE_MS) return
+    this.lastQuotaErrorBySession.set(key, now)
+    if (this.lastQuotaErrorBySession.size > SESSION_MAP_LIMIT) {
+      const oldest = this.lastQuotaErrorBySession.keys().next().value
+      if (typeof oldest === 'string') this.lastQuotaErrorBySession.delete(oldest)
     }
-    this.lastQuotaErrorAt = errorAt
     this.quotaChain = this.quotaChain
-      .then(() => this.handleQuotaLimit(errorAt))
+      .then(() => this.handleQuotaLimit(errorAt, nativeSessionId, now))
       .catch((error: unknown) => {
         this.onLog?.(`oc-quota: quota handler failed: ${errorMessage(error)}`)
       })
@@ -603,7 +798,11 @@ export class PoolService {
     }
   }
 
-  private async handleQuotaLimit(errorAt: number): Promise<void> {
+  private async handleQuotaLimit(
+    errorAt: number,
+    nativeSessionId: string,
+    receivedAt: number
+  ): Promise<void> {
     if (this.disposed) return
     const proxyKey = this.resolveQuotaProxyKey(errorAt)
     if (!proxyKey) {
@@ -615,27 +814,175 @@ export class PoolService {
     const cache = this.refreshSync()
     const now = Date.now()
     if (!cache.proxies.some((proxy) => proxy.key === proxyKey)) return
-    if (isCooling(cache.state.entries[proxyKey], now)) return
-    const wasSticky = this.bridgeProxyKey === proxyKey
-    await this.report(proxyKey, 'limited', 'quota: free limit')
-    const rotatedTo =
-      wasSticky && this.bridgeProxyKey !== null && this.bridgeProxyKey !== proxyKey
-        ? this.bridgeProxyKey
-        : null
-    if (rotatedTo) {
-      this.autoRotateLastReason = `quota limit → ${rotatedTo}`
-      this.onLog?.(
-        `oc-quota: quota limit reached on ${proxyKey}; marked limited and rotated to ${rotatedTo}`
-      )
-      this.maybeNotify(
-        `quota:${proxyKey}`,
-        'oc-quota proxy quota limit',
-        `${proxyKey} hit its quota limit; marked limited and rotated to ${rotatedTo}.`
-      )
+    const inBurst = receivedAt < this.quotaBurstUntil
+    let limitedProxyKey = proxyKey
+    let rotatedTo: string | null = null
+    if (!inBurst) {
+      this.quotaBurstUntil = now + QUOTA_BURST_MS
+      this.quotaBurstProxyKey = proxyKey
+      const alreadyCooling = isCooling(cache.state.entries[proxyKey], now)
+      if (!alreadyCooling) {
+        await this.report(proxyKey, 'limited', 'quota: free limit')
+      } else if (this.bridgeProxyKey === proxyKey) {
+        await this.rotateAwayFromSticky(proxyKey, 'quota limit')
+      }
+      const current = this.bridgeProxyKey
+      if (current && current !== proxyKey) rotatedTo = current
+      if (rotatedTo) {
+        this.autoRotateLastReason = `quota limit → ${rotatedTo}`
+        this.onLog?.(
+          `oc-quota: quota limit reached on ${proxyKey}; marked limited and rotated to ${rotatedTo}`
+        )
+        this.maybeNotify(
+          `quota:${proxyKey}`,
+          'oc-quota proxy quota limit',
+          `${proxyKey} hit its quota limit; marked limited and rotated to ${rotatedTo}.`
+        )
+      } else {
+        this.onLog?.(`oc-quota: quota limit reached on ${proxyKey}; marked limited`)
+      }
     } else {
-      this.onLog?.(`oc-quota: quota limit reached on ${proxyKey}; marked limited`)
+      // Another session's failure from the same burst can be logged after the
+      // bridge already rotated; never blame the fresh replacement proxy for it.
+      limitedProxyKey = this.quotaBurstProxyKey ?? proxyKey
+      const current = this.bridgeProxyKey
+      if (current && current !== limitedProxyKey) rotatedTo = current
+      this.onLog?.(
+        `oc-quota: quota limit also reported on ${proxyKey} during the same burst; keeping ${limitedProxyKey} limited`
+      )
     }
     this.scheduleEmit()
+    if (this.autoContinueOnQuota) {
+      void this.autoContinueAfterQuota({
+        nativeSessionId,
+        limitedProxyKey
+      }).catch((error: unknown) => {
+        this.onLog?.(`oc-quota: auto-continue failed: ${probeError(error)}`)
+      })
+    }
+  }
+
+  private rememberOrcaSession(nativeSessionId: string, orcaSessionId: string): void {
+    const native = nativeSessionId.trim()
+    const orca = orcaSessionId.trim()
+    if (!native || !orca) return
+    if (this.nativeSessionToOrca.has(native)) this.nativeSessionToOrca.delete(native)
+    this.nativeSessionToOrca.set(native, orca)
+    while (this.nativeSessionToOrca.size > SESSION_MAP_LIMIT) {
+      const oldest = this.nativeSessionToOrca.keys().next().value
+      if (typeof oldest !== 'string') break
+      this.nativeSessionToOrca.delete(oldest)
+    }
+  }
+
+  private recordAgentSession(event: { paneKey?: string; sessionId?: string | null }): void {
+    const native = String(event.sessionId ?? '').trim()
+    const orca = orcaSessionIdFromPaneKey(String(event.paneKey ?? ''))
+    if (!native || !orca || native === orca) return
+    this.rememberOrcaSession(native, orca)
+  }
+
+  private async resolveOrcaSessionId(nativeSessionId: string): Promise<string | null> {
+    const native = nativeSessionId.trim()
+    if (!native) return null
+    const mapped = this.nativeSessionToOrca.get(native)
+    if (mapped) return mapped
+    if (this.resolveOrcaSessionOption) {
+      try {
+        const resolved = await this.resolveOrcaSessionOption(native)
+        if (typeof resolved === 'string' && resolved.trim()) {
+          this.rememberOrcaSession(native, resolved.trim())
+          return resolved.trim()
+        }
+      } catch {
+        // fall through to Orca's session DB
+      }
+    }
+    const fromDb = await lookupOrcaSessionByNativeId(this.orcaSessionDbFile, native)
+    if (fromDb) this.rememberOrcaSession(native, fromDb)
+    return fromDb
+  }
+
+  private async autoContinueAfterQuota(input: {
+    nativeSessionId: string
+    limitedProxyKey: string
+  }): Promise<void> {
+    if (this.disposed || !this.autoContinueOnQuota) return
+    if (!input.nativeSessionId) {
+      this.onLog?.('oc-quota: quota limit log had no session id; chat was not auto-continued')
+      return
+    }
+    const currentKey = this.bridgeProxyKey
+    if (!currentKey || currentKey === input.limitedProxyKey) {
+      this.onLog?.('oc-quota: no replacement proxy is sticky yet; chat was not auto-continued')
+      return
+    }
+    const checkCurrent = (): boolean => {
+      if (this.disposed) return false
+      const key = this.bridgeProxyKey
+      if (!key || key === input.limitedProxyKey) return false
+      const view = this.refreshSync()
+      if (isCooling(view.state.entries[key], Date.now())) return false
+      return Boolean(this.bridge?.getState().listening)
+    }
+    if (!checkCurrent()) return
+    const orcaSessionId = await this.resolveOrcaSessionId(input.nativeSessionId)
+    if (this.disposed) return
+    if (!orcaSessionId) {
+      this.onLog?.(
+        `oc-quota: no Orca chat matches OpenCode session ${shortSessionId(input.nativeSessionId)}; chat was not auto-continued`
+      )
+      return
+    }
+    if (this.pendingAutoContinue.has(orcaSessionId)) return
+    const now = Date.now()
+    const attempts = (this.autoContinueAttempts.get(orcaSessionId) ?? []).filter(
+      (at) => now - at < QUOTA_CONTINUE_WINDOW_MS
+    )
+    if (attempts.length >= QUOTA_CONTINUE_MAX_ATTEMPTS) {
+      this.autoContinueAttempts.set(orcaSessionId, attempts)
+      this.onLog?.(
+        `oc-quota: auto-continue limit reached for chat ${orcaSessionId}; not sending another continuation`
+      )
+      return
+    }
+    attempts.push(now)
+    this.autoContinueAttempts.set(orcaSessionId, attempts)
+    if (this.autoContinueAttempts.size > SESSION_MAP_LIMIT) {
+      const oldest = this.autoContinueAttempts.keys().next().value
+      if (typeof oldest === 'string') this.autoContinueAttempts.delete(oldest)
+    }
+    this.pendingAutoContinue.add(orcaSessionId)
+    try {
+      if (this.quotaContinueDelayMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, this.quotaContinueDelayMs)
+          timer.unref?.()
+        })
+      }
+      if (!checkCurrent()) return
+      const targetProxy = this.bridgeProxyKey ?? ''
+      try {
+        if (this.sendQuotaContinueOption) {
+          await this.sendQuotaContinueOption({
+            orcaSessionId,
+            nativeSessionId: input.nativeSessionId,
+            text: QUOTA_CONTINUE_MESSAGE
+          })
+        } else {
+          await sendAgentMessage({ sessionId: orcaSessionId, text: QUOTA_CONTINUE_MESSAGE })
+        }
+        this.onLog?.(
+          `oc-quota: auto-continue sent for chat ${orcaSessionId} via ${targetProxy}`
+        )
+      } catch (error) {
+        this.onLog?.(
+          `oc-quota: could not auto-continue chat ${orcaSessionId}: ${probeError(error)}`
+        )
+      }
+    } finally {
+      this.pendingAutoContinue.delete(orcaSessionId)
+    }
   }
 
   /** True when a loopback target port belongs to the main or a per-tab bridge. */
@@ -715,6 +1062,7 @@ export class PoolService {
     autoScanMinutes?: number
     notifyOnFailover?: boolean
     useEnvironment?: boolean
+    autoContinueOnQuota?: boolean
   }): PoolSnapshot {
     const nextDir = String(options.configDir ?? '').trim()
     const dirChanged = nextDir !== this.configDirInput
@@ -768,6 +1116,9 @@ export class PoolService {
     }
     if (options.notifyOnFailover !== undefined) {
       this.notifyOnFailover = options.notifyOnFailover !== false
+    }
+    if (options.autoContinueOnQuota !== undefined) {
+      this.autoContinueOnQuota = options.autoContinueOnQuota !== false
     }
     if (options.bridgePort !== undefined) {
       const nextPort = normalizeBridgePort(options.bridgePort)
@@ -1149,7 +1500,9 @@ export class PoolService {
     sessionId?: string | null
     terminalId?: string
   }): void {
-    if (this.disposed || this.autoRotateMode !== 'turn' || event.state !== 'done') return
+    if (this.disposed) return
+    this.recordAgentSession(event)
+    if (this.autoRotateMode !== 'turn' || event.state !== 'done') return
     const isChat = (event.paneKey ?? '').startsWith('structured-agent-session-')
     const isTrackedTerminal = Boolean(
       event.terminalId &&

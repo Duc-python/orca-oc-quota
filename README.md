@@ -29,9 +29,10 @@ WARP integration is intentionally not included.
 
 ## Requirements
 
-- Orca `>= 1.4.248` (plugin API version 1). Launching Chat UI needs Orca's CLI (`orca`) reachable
-  from the plugin worker, i.e. Orca's `resources/bin` directory on `PATH` (Orca puts it there for
-  plugin workers) or `OCP_ORCA_CLI` pointing at `orca` / `orca.exe`.
+- Orca `>= 1.4.248` (plugin API version 1). Launching Chat UI and auto-continuing a chat after a
+  quota rotation both need Orca's CLI (`orca`) reachable from the plugin worker, i.e. Orca's
+  `resources/bin` directory on `PATH` (Orca puts it there for plugin workers) or `OCP_ORCA_CLI`
+  pointing at `orca` / `orca.exe`.
 - For automatic Environment line setup, the local Orca runtime metadata file (for example
   `%APPDATA%\orca\orca-runtime.json` on Windows or
   `~/Library/Application Support/orca/orca-runtime.json` on macOS, or
@@ -160,6 +161,15 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
   started are ignored, and lines emitted while a Probe is running are never attributed to the
   sticky proxy. Only structured Chat UI (`role=server`) traffic is watched; terminal tab proxies
   are still checked with **Probe**.
+- **Auto-continue the interrupted chat** (setting `autoContinueOnQuota`, default `true`): after a
+  quota rotation, the plugin maps the log's OpenCode `sessionID` to its Orca chat (from
+  `agent.status.changed` events, or Orca's local `agent-session-domain.db`;
+  `OCP_ORCA_SESSION_DB` overrides the path) and runs `orca agent send <session> "Continue…" --json`
+  so the chat resumes through the new proxy without a manual retry. The continuation waits for the
+  new bridge proxy to be ready, is capped at 4 attempts per chat in 10 minutes, and is skipped when
+  no replacement proxy is sticky or the CLI is unavailable. Another session's error logged during
+  the same 5-second burst never blames the fresh replacement proxy. Turn the setting off to rotate
+  only and resume chats manually.
 - **Reload** re-reads the pool files from disk, discarding cached state.
 - **Add proxies** (in the Proxies section) is a multi-line box: paste one proxy per line and press
   **Add proxies** or `Ctrl+Enter`. Valid new lines are appended to `proxies.txt`; lines that match
@@ -217,6 +227,7 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
 | `autoRotateMinutes` | integer 1–1440 | `10` | Interval in minutes used when `autoRotate` is `interval`. |
 | `autoScanMinutes` | integer 0–1440 | `15` | Run the background TCP reachability scan on this interval in minutes. `0` turns the scheduled scan off. |
 | `notifyOnFailover` | boolean | `true` | Show an Orca desktop notification when the bridge marks a failing proxy dead and fails over. |
+| `autoContinueOnQuota` | boolean | `true` | When OpenCode reports a quota/rate limit and the Chat UI proxy rotates, send a continuation message to the interrupted Orca chat so it keeps working without a manual retry. |
 
 ## How traffic is routed
 
@@ -464,6 +475,12 @@ runs; the worker reloads on change.
   `quota limit reached on … marked limited and rotated to …`. If the OpenCode log lives elsewhere,
   set `OCP_OPENCODE_LOG_FILE` for the Orca process and reload the plugin. Terminal tab traffic uses
   its own pinned proxy and is checked with **Probe**.
+- **Chat rotates but does not resume by itself** — check that **Auto-continue chat after quota
+  rotation** is on, that `orca agent send` is available to the worker (`OCP_ORCA_CLI`), and look
+  for `auto-continue sent for chat …` / `could not auto-continue chat …` in the worker log. The
+  plugin needs the chat's OpenCode session mapping; if Orca's data folder moved, set
+  `OCP_ORCA_SESSION_DB` to its `agent-session-domain.db` and reload. After 4 auto-continues in
+  10 minutes for one chat it stops resending until that window passes.
 - **Bridge card shows `Error` / "bridge port 43128 is already in use"** — another process (or a
   second Orca window with this plugin) owns the port. Set a different **Local bridge port** in
   Settings; while **Use Environment line** is on, the plugin updates Orca's Environment line
@@ -557,14 +574,16 @@ Source layout:
   origin-form/self-loop rejection, DNS-aware local bypass, CONNECT/plain HTTP/HTTP(S)/SOCKS
   upstream dialing, failover, recent tunnel records, tunnel lifecycle.
 - `src/pool-service.ts` — pool snapshot, synchronous sticky pick, per-tab bridges, cursor
-  persistence, rotate, auto-rotate timers, background TCP scan timer, exit IP check, proxy file
-  edits/watch, report, probe runner, lifecycle and cleanup.
+  persistence, rotate, auto-rotate timers, OpenCode quota log watcher, chat auto-continue,
+  background TCP scan timer, exit IP check, proxy file edits/watch, report, probe runner,
+  lifecycle and cleanup.
 - `src/bypass.ts` — always-direct host checks and `bypassHosts` pattern matcher.
 - `src/proxy-files.ts` — reads/edits `proxies.txt` and `<proxyFile>.off` without exposing raw
   lines.
 - `src/exit-check.ts` — requests the exit IP through the local bridge's CONNECT tunnel.
-- `src/chat-launch.ts` — locates the Orca CLI, builds `agent launch --surface chat` arguments and
-  parses/validates the JSON launch receipt (rejects terminal fallbacks).
+- `src/chat-launch.ts` — locates the Orca CLI, builds `agent launch --surface chat` arguments,
+  parses/validates the JSON launch receipt (rejects terminal fallbacks), and runs
+  `agent send` for post-quota chat continuation.
 - `src/ocp/` — vendored/adapted oc-quota core (config, proxy parsing, state, lock, files, TCP,
   classification, process runner, OpenCode discovery, probe helpers) and its tests.
 - `src/panel.tsx` — Orca declarative panel (`components` UI, no build step).

@@ -19,6 +19,7 @@ type PluginSettings = {
   autoScanMinutes: number
   notifyOnFailover: boolean
   useEnvironment: boolean
+  autoContinueOnQuota: boolean
 }
 
 let activeService: PoolService | null = null
@@ -54,7 +55,9 @@ async function readSettings(orca: OrcaWorkerApi): Promise<PluginSettings> {
     autoRotateMinutes: clampInteger(raw.autoRotateMinutes, 10, 1, 1440),
     autoScanMinutes: clampInteger(raw.autoScanMinutes, 15, 0, 1440),
     notifyOnFailover: typeof raw.notifyOnFailover === 'boolean' ? raw.notifyOnFailover : true,
-    useEnvironment: typeof raw.useEnvironment === 'boolean' ? raw.useEnvironment : true
+    useEnvironment: typeof raw.useEnvironment === 'boolean' ? raw.useEnvironment : true,
+    autoContinueOnQuota:
+      typeof raw.autoContinueOnQuota === 'boolean' ? raw.autoContinueOnQuota : true
   }
 }
 
@@ -102,6 +105,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     autoScanMinutes: settings.autoScanMinutes,
     notifyOnFailover: settings.notifyOnFailover,
     useEnvironment: settings.useEnvironment,
+    autoContinueOnQuota: settings.autoContinueOnQuota,
     onLog: (message) => orca.log(message),
     onNotify: (title, body) => {
       if (!settings.notifyOnFailover) return
@@ -307,7 +311,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       key !== 'autoRotateMinutes' &&
       key !== 'autoScanMinutes' &&
       key !== 'notifyOnFailover' &&
-      key !== 'useEnvironment'
+      key !== 'useEnvironment' &&
+      key !== 'autoContinueOnQuota'
     ) {
       return
     }
@@ -325,7 +330,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           autoRotateMinutes: settings.autoRotateMinutes,
           autoScanMinutes: settings.autoScanMinutes,
           notifyOnFailover: settings.notifyOnFailover,
-          useEnvironment: settings.useEnvironment
+          useEnvironment: settings.useEnvironment,
+          autoContinueOnQuota: settings.autoContinueOnQuota
         })
         await publish(snap)
         void syncEnvironment(true)
