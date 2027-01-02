@@ -635,6 +635,108 @@ test('PoolBridge rejects origin-form requests on the proxy port without looping'
   }
 })
 
+test('PoolBridge reports recent proxied tunnel traffic as busy until it goes quiet', async () => {
+  const upstream = await startFakeHttpProxy()
+  const key = `127.0.0.1:${upstream.port}`
+  const bridge = bridgeFor(() => ({
+    proxy: { key, url: `http://${key}` },
+    error: null
+  }))
+  try {
+    const state = await bridge.start()
+    const tunnel = await openBridgeTunnel(state.url, 'api.example.com:443')
+    tunnel.write('one')
+    assert.equal(await tunnel.nextData(), 'one')
+    assert.equal(bridge.hasBusyProxiedTunnels(100), true)
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(bridge.hasBusyProxiedTunnels(100), false)
+    tunnel.close()
+    await tunnel.closed
+  } finally {
+    await bridge.stop()
+    await upstream.close()
+  }
+})
+
+test('PoolBridge keeps a pending proxied request busy after the idle window', async () => {
+  const sockets = new Set<net.Socket>()
+  const silent = net.createServer((socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.on('error', () => socket.destroy())
+    let pending = ''
+    let established = false
+    socket.on('data', (chunk: Buffer) => {
+      if (established) return
+      pending += chunk.toString('latin1')
+      if (pending.indexOf('\r\n\r\n') < 0) return
+      established = true
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+    })
+  })
+  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve))
+  const address = silent.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const key = `127.0.0.1:${port}`
+  const bridge = bridgeFor(() => ({
+    proxy: { key, url: `http://${key}` },
+    error: null
+  }))
+  try {
+    const state = await bridge.start()
+    const tunnel = await openBridgeTunnel(state.url, 'api.example.com:443')
+    tunnel.write('request awaiting response')
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(bridge.hasBusyProxiedTunnels(50, 5000), true)
+    tunnel.close()
+    await tunnel.closed
+  } finally {
+    await bridge.stop()
+    for (const socket of sockets) socket.destroy()
+    sockets.clear()
+    await new Promise<void>((resolve) => silent.close(() => resolve()))
+  }
+})
+
+test('PoolBridge closes only tunnels pinned to the rotated-away proxy', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  let activeKey = keyA
+  const bridge = bridgeFor(() => ({
+    proxy:
+      activeKey === keyA
+        ? { key: keyA, url: `http://${keyA}` }
+        : { key: keyB, url: `http://${keyB}` },
+    error: null
+  }))
+  try {
+    const state = await bridge.start()
+    const first = await openBridgeTunnel(state.url, 'api.example.com:443')
+    first.write('a')
+    assert.equal(await first.nextData(), 'a')
+    activeKey = keyB
+    const second = await openBridgeTunnel(state.url, 'api.example.com:443')
+    second.write('b')
+    assert.equal(await second.nextData(), 'b')
+    assert.equal(upstreamA.requests.length, 1)
+    assert.equal(upstreamB.requests.length, 1)
+
+    assert.equal(bridge.closeTunnelsForProxy(keyA), 1)
+    await first.closed
+    second.write('still-b')
+    assert.equal(await second.nextData(), 'still-b')
+    assert.equal(bridge.getState().activeTunnels, 1)
+    second.close()
+    await second.closed
+  } finally {
+    await bridge.stop()
+    await upstreamA.close()
+    await upstreamB.close()
+  }
+})
+
 test('PoolBridge refuses plain HTTP absolute-form requests aimed at its own port', async () => {
   let ownPort = 0
   const bridge = bridgeFor(() => ({ proxy: null, error: 'no ready proxy' }), {

@@ -208,6 +208,49 @@ test('panel shows the Environment line auto-setup toggle and turns it off', asyn
   await view.unmount()
 })
 
+test('panel toggles timed rotation and saves the interval', async () => {
+  const snap = fixtureSnapshot({
+    autoRotate: {
+      mode: 'off',
+      intervalMinutes: 10,
+      lastAt: null,
+      nextAt: null,
+      lastReason: null
+    }
+  })
+  const host = mockHost({
+    settings: { autoRotate: 'off', autoRotateMinutes: 10 },
+    requests: { 'pool.status': snap }
+  })
+  const view = await mount(panel, { host })
+  await view.settled()
+  assert.ok(view.find({ text: /Auto-rotate: Off/ }))
+  assert.ok(view.find({ role: 'switch', label: 'Rotate on a timer' }))
+  assert.ok(view.find({ label: 'Rotate every (minutes)' }))
+
+  await view.toggle({ role: 'switch', label: 'Rotate on a timer' })
+  assert.equal(host.data().settings.autoRotate, 'interval')
+  assert.ok(view.find({ text: /Auto-rotate: Every 10 min/ }))
+
+  await view.type({ label: 'Rotate every (minutes)' }, '15', { replace: true })
+  await view.press({ role: 'button', text: 'Save interval' })
+  assert.equal(host.data().settings.autoRotateMinutes, 15)
+  assert.ok(view.find({ text: /Auto-rotate: Every 15 min/ }))
+  assert.equal(view.valueOf({ label: 'Rotate every (minutes)' }), '15')
+
+  await view.type({ label: 'Rotate every (minutes)' }, '0', { replace: true })
+  await view.press({ role: 'button', text: 'Save interval' })
+  assert.equal(host.data().settings.autoRotateMinutes, 15)
+  assert.ok(view.find({ text: /Enter whole minutes between 1 and 1440/ }))
+
+  await view.toggle({ role: 'switch', label: 'Rotate on a timer' })
+  assert.equal(host.data().settings.autoRotate, 'off')
+  assert.ok(view.find({ text: /Auto-rotate: Off/ }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
 test('panel shows bridge bind errors and non-listening state', async () => {
   const base = fixtureSnapshot()
   const snap = fixtureSnapshot({

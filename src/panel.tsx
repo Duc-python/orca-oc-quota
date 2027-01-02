@@ -39,8 +39,10 @@ const notice = atom<{ tone: 'neutral' | 'success' | 'warning' | 'danger'; text: 
 const copyState = atom<{ tone: 'success' | 'danger'; text: string } | null>(null)
 /** Proxy lines typed into the Add proxies box (kept local until sent to the worker). */
 const draftProxies = atom('')
-/** Which Environment toggle is being saved to plugin settings, or null. */
+/** Which setting is being saved to plugin settings, or null. */
 const savingSetting = atom<string | null>(null)
+/** Draft text for the timed-rotation interval input (cleared after saving). */
+const rotateMinutesDraft = atom<string | null>(null)
 /** Server-side search over the full proxy list so huge pools stay out of the panel. */
 const proxyFilter = atom('')
 const proxySearch = atom<ProxySearchAnswer | null>(null)
@@ -138,6 +140,68 @@ async function saveEnvironmentSetting(useEnvironment: boolean): Promise<void> {
         }
       })
     }
+  } catch (error) {
+    set(notice, { tone: 'danger', text: errorText(error) })
+  } finally {
+    set(savingSetting, null)
+  }
+}
+
+async function saveAutoRotateTimer(enabled: boolean): Promise<void> {
+  if (read(savingSetting)) return
+  set(savingSetting, 'autoRotate')
+  set(notice, null)
+  try {
+    await settings.set('autoRotate', enabled ? 'interval' : 'off')
+    const current = read(snapshot)
+    if (current) {
+      set(snapshot, {
+        ...current,
+        autoRotate: {
+          ...current.autoRotate,
+          mode: enabled ? 'interval' : 'off',
+          nextAt: enabled
+            ? Date.now() + current.autoRotate.intervalMinutes * 60000
+            : null
+        }
+      })
+    }
+  } catch (error) {
+    set(notice, { tone: 'danger', text: errorText(error) })
+  } finally {
+    set(savingSetting, null)
+  }
+}
+
+async function saveAutoRotateMinutes(rawValue?: string): Promise<void> {
+  if (read(savingSetting)) return
+  const current = read(snapshot)
+  if (!current) return
+  const raw = (rawValue ?? read(rotateMinutesDraft) ?? String(current.autoRotate.intervalMinutes)).trim()
+  const minutes = Number(raw)
+  if (!/^\d+$/.test(raw) || !Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+    set(notice, { tone: 'warning', text: 'Enter whole minutes between 1 and 1440.' })
+    return
+  }
+  set(savingSetting, 'autoRotateMinutes')
+  set(notice, null)
+  try {
+    await settings.set('autoRotateMinutes', minutes)
+    const latest = read(snapshot)
+    if (latest) {
+      set(snapshot, {
+        ...latest,
+        autoRotate: {
+          ...latest.autoRotate,
+          intervalMinutes: minutes,
+          nextAt:
+            latest.autoRotate.mode === 'interval'
+              ? Date.now() + minutes * 60000
+              : latest.autoRotate.nextAt
+        }
+      })
+    }
+    set(rotateMinutesDraft, null)
   } catch (error) {
     set(notice, { tone: 'danger', text: errorText(error) })
   } finally {
@@ -404,6 +468,7 @@ export default function Panel() {
   const exitLine = exitCheckText(snap.exitCheck)
   const disabledCount = snap.disabledCount
   const saving = read(savingSetting)
+  const minutesDraft = read(rotateMinutesDraft)
   const environmentLine = environmentStatusText(snap.environment, snap.bridge.listening)
   const filter = read(proxyFilter)
   const filterQuery = filter.trim()
@@ -577,6 +642,43 @@ export default function Panel() {
             {`Auto-rotate: ${autoRotateLabel(snap.autoRotate)}${
               snap.autoRotate.lastReason ? ` · last: ${snap.autoRotate.lastReason}` : ''
             }${snap.autoRotate.nextAt !== null ? ` · next ${clock(snap.autoRotate.nextAt)}` : ''}`}
+          </Text>
+          <Row gap="md" align="center" wrap>
+            <Switch
+              label="Rotate on a timer"
+              checked={snap.autoRotate.mode === 'interval'}
+              disabled={saving !== null}
+              onChange={(checked) => void saveAutoRotateTimer(checked)}
+            />
+            {snap.autoRotate.mode === 'turn' ? (
+              <Text muted size="xs">
+                Currently after each turn; turning this on switches to timed rotation.
+              </Text>
+            ) : null}
+          </Row>
+          <Row gap="xs" align="center" wrap>
+            <Input
+              label="Rotate every (minutes)"
+              value={minutesDraft ?? String(snap.autoRotate.intervalMinutes)}
+              disabled={saving !== null}
+              onChange={(value) => set(rotateMinutesDraft, value)}
+              onSubmit={(value) => {
+                set(rotateMinutesDraft, value)
+                void saveAutoRotateMinutes(value)
+              }}
+            />
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={saving !== null}
+              onPress={() => void saveAutoRotateMinutes()}
+            >
+              Save interval
+            </Button>
+          </Row>
+          <Text muted size="xs">
+            Timed rotation waits until active OpenCode requests finish before switching proxy, so
+            responses are not interrupted.
           </Text>
           <Text muted size="xs">
             {`Direct bypass (no proxy): localhost/LAN${

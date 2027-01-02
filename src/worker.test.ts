@@ -1042,6 +1042,121 @@ test('auto-rotate interval and background scan timers are scheduled and cleared 
   }
 })
 
+test('timed auto-rotate waits for active proxied traffic to go idle before rotating', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  const fixture = makeFixture([keyA, keyB])
+  const logs: string[] = []
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: 0,
+    autoRotate: 'interval',
+    autoRotateMinutes: 1,
+    autoRotateIntervalMs: 120,
+    autoRotateIdleMs: 150,
+    autoRotateIdlePollMs: 30,
+    onLog: (line) => logs.push(line)
+  })
+  try {
+    const bridgeUrl = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.bridge.listening, true)
+      return snap.bridge.url
+    })
+    const tunnel = await openBridgeTunnel(bridgeUrl, 'api.example.com:443')
+    tunnel.write('one')
+    assert.equal(await tunnel.nextData(), 'one')
+    assert.equal(service.snapshot().nextProxyKey, keyA)
+
+    // Keep a request busy across the interval tick: the tunnel must stay open
+    // and the sticky proxy must not switch under it.
+    let sawWaiting = false
+    const until = Date.now() + 280
+    while (Date.now() < until) {
+      tunnel.write('chunk')
+      assert.equal(await tunnel.nextData(), 'chunk')
+      const current = service.snapshot()
+      assert.equal(current.nextProxyKey, keyA)
+      if ((current.autoRotate.lastReason ?? '').includes('waiting for OpenCode requests')) {
+        sawWaiting = true
+      }
+      await new Promise((resolve) => setTimeout(resolve, 35))
+    }
+    assert.equal(sawWaiting, true)
+
+    const rotated = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.nextProxyKey, keyB)
+      return snap
+    }, 5000)
+    assert.match(rotated.autoRotate.lastReason ?? '', /^interval → /)
+    assert.ok(rotated.autoRotate.lastAt !== null)
+    assert.ok((rotated.autoRotate.nextAt ?? 0) > Date.now())
+    await tunnel.closed
+    assert.equal(upstreamB.requests.filter((entry) => entry.target === 'api.example.com:443').length, 0)
+    assert.ok(logs.some((line) => line.includes('auto-rotated proxy (interval)')))
+  } finally {
+    await service.dispose()
+    fixture.cleanup()
+    await upstreamA.close()
+    await upstreamB.close()
+  }
+})
+
+test('timed auto-rotate waits while a structured chat session is working', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  const fixture = makeFixture([keyA, keyB])
+  const logs: string[] = []
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: 0,
+    autoRotate: 'interval',
+    autoRotateMinutes: 1,
+    autoRotateIntervalMs: 100,
+    autoRotateIdleMs: 50,
+    autoRotateIdlePollMs: 20,
+    onLog: (line) => logs.push(line)
+  })
+  const paneKey = 'structured-agent-session-11111111-1111-4111-8111-111111111111:turn-1'
+  try {
+    const bridgeUrl = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.bridge.listening, true)
+      return snap.bridge.url
+    })
+    const tunnel = await openBridgeTunnel(bridgeUrl, 'api.example.com:443')
+    tunnel.write('chat')
+    assert.equal(await tunnel.nextData(), 'chat')
+    tunnel.close()
+    await tunnel.closed
+
+    service.handleAgentStatus({ state: 'working', paneKey, sessionId: 'ses_working' })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const waiting = service.snapshot()
+    assert.equal(waiting.nextProxyKey, keyA)
+    assert.match(waiting.autoRotate.lastReason ?? '', /waiting for OpenCode requests to finish/)
+
+    service.handleAgentStatus({ state: 'done', paneKey, sessionId: 'ses_working' })
+    const rotated = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.nextProxyKey, keyB)
+      return snap
+    }, 3000)
+    assert.match(rotated.autoRotate.lastReason ?? '', /^interval → /)
+    assert.ok(logs.some((line) => line.includes('auto-rotated proxy (interval)')))
+  } finally {
+    await service.dispose()
+    fixture.cleanup()
+    await upstreamA.close()
+    await upstreamB.close()
+  }
+})
+
 test('pool proxy edits add, disable, enable, remove lines and auto-reload external changes', async () => {
   const fixture = makeFixture(['http://user:pass@127.0.0.1:18081'])
   let worker: Awaited<ReturnType<typeof mountWorker>> | null = null

@@ -73,6 +73,10 @@ type ActiveTunnel = {
   target: string
   proxyKey: string
   entry: BridgeTunnel
+  startedAt: number
+  lastClientAt: number
+  lastUpstreamAt: number
+  awaitingResponse: boolean
 }
 
 type ReadWaiter =
@@ -792,6 +796,47 @@ export class PoolBridge {
     if (active.length > 0) this.onTunnelEnd?.()
   }
 
+  /**
+   * Close proxied tunnels still using one upstream proxy, leaving bypass/direct
+   * connections and any tunnel already moved to a newer proxy untouched.
+   */
+  closeTunnelsForProxy(proxyKey: string): number {
+    let closed = 0
+    for (const tunnel of [...this.tunnels]) {
+      if (tunnel.entry.direct || tunnel.entry.bypass) continue
+      if (tunnel.entry.proxyKey !== proxyKey) continue
+      this.tunnels.delete(tunnel)
+      tunnel.entry.active = false
+      if (!tunnel.client.destroyed) tunnel.client.destroy()
+      if (!tunnel.upstream.destroyed) tunnel.upstream.destroy()
+      closed++
+    }
+    if (closed > 0) {
+      this.state.activeTunnels = this.tunnels.size
+      this.onTunnelEnd?.()
+    }
+    return closed
+  }
+
+  /**
+   * True while a proxied tunnel is handling a request: bytes moved recently or
+   * the client sent data more recently than the server answered (response
+   * pending/streaming). Used to delay automatic rotation until a quiet point.
+   */
+  hasBusyProxiedTunnels(idleMs: number, pendingMaxMs = 30000, now = Date.now()): boolean {
+    for (const tunnel of this.tunnels) {
+      if (tunnel.entry.direct || tunnel.entry.bypass) continue
+      const last = Math.max(tunnel.startedAt, tunnel.lastClientAt, tunnel.lastUpstreamAt)
+      if (now - last < idleMs) return true
+      // The client sent data after the last server bytes and has not seen a
+      // response yet (for example the model is still thinking).
+      if (tunnel.awaitingResponse && now - tunnel.lastClientAt < pendingMaxMs) {
+        return true
+      }
+    }
+    return false
+  }
+
   private async handleClient(client: net.Socket): Promise<void> {
     client.on('error', () => {
       if (!client.destroyed) client.destroy()
@@ -1107,7 +1152,11 @@ export class PoolBridge {
       upstream,
       target,
       proxyKey: proxyKey ?? 'direct',
-      entry
+      entry,
+      startedAt: at,
+      lastClientAt: at,
+      lastUpstreamAt: at,
+      awaitingResponse: !request.connect || rest.length > 0
     }
     this.tunnels.add(tunnel)
     this.state.activeTunnels = this.tunnels.size
@@ -1150,6 +1199,14 @@ export class PoolBridge {
     client.once('close', cleanup)
     upstream.once('error', cleanup)
     upstream.once('close', cleanup)
+    client.on('data', () => {
+      tunnel.lastClientAt = Date.now()
+      tunnel.awaitingResponse = true
+    })
+    upstream.on('data', () => {
+      tunnel.lastUpstreamAt = Date.now()
+      tunnel.awaitingResponse = false
+    })
 
     upstream.setNoDelay(true)
     if (request.connect) {
