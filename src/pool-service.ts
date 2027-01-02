@@ -58,6 +58,9 @@ import type {
 } from './types'
 
 const MAX_TAB_BRIDGES = 24
+// During a plugin reload the old worker can hold the bridge port briefly while
+// the new worker starts. Retry EADDRINUSE for a few seconds before giving up.
+const BRIDGE_BIND_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000, 4000]
 const AUTO_TURN_GRACE_MS = 1200
 // Automatic rotation only needs a short gap between OpenCode requests: no
 // proxied tunnel bytes for this window and no request still awaiting its first
@@ -446,6 +449,8 @@ export class PoolService {
   private persistChain: Promise<void> = Promise.resolve()
   private bridge: PoolBridge | null = null
   private bridgeChain: Promise<void> = Promise.resolve()
+  private bridgeRetryTimer: ReturnType<typeof setTimeout> | null = null
+  private bridgeRetryAttempt = 0
   private tabBridges: TabBridgeEntry[] = []
   private tabCursorValue: number | null = null
   private emitTimer: ReturnType<typeof setTimeout> | null = null
@@ -568,6 +573,29 @@ export class PoolService {
   }
 
   private scheduleBridgeRestart(): void {
+    if (this.bridgeRetryTimer) {
+      clearTimeout(this.bridgeRetryTimer)
+      this.bridgeRetryTimer = null
+    }
+    this.bridgeRetryAttempt = 0
+    this.queueBridgeStart()
+  }
+
+  private scheduleBridgeBindRetry(): boolean {
+    const delay = BRIDGE_BIND_RETRY_DELAYS_MS[this.bridgeRetryAttempt]
+    if (delay === undefined || this.disposed) return false
+    this.bridgeRetryAttempt++
+    if (this.bridgeRetryTimer) clearTimeout(this.bridgeRetryTimer)
+    this.bridgeRetryTimer = setTimeout(() => {
+      this.bridgeRetryTimer = null
+      if (this.disposed) return
+      this.queueBridgeStart()
+    }, delay)
+    this.bridgeRetryTimer.unref?.()
+    return true
+  }
+
+  private queueBridgeStart(): void {
     this.bridgeChain = this.bridgeChain
       .then(async () => {
         const previous = this.bridge
@@ -593,8 +621,14 @@ export class PoolService {
           await bridge.stop().catch(() => undefined)
           return
         }
-        if (state.error) this.onLog?.(`oc-quota: ${state.error}`)
-        else this.onLog?.(`oc-quota: Chat UI bridge listening on ${state.url}`)
+        if (state.error) {
+          const firstAttempt = this.bridgeRetryAttempt === 0
+          if (firstAttempt) this.onLog?.(`oc-quota: ${state.error}`)
+          if (bridge.getStartErrorCode() === 'EADDRINUSE') this.scheduleBridgeBindRetry()
+        } else {
+          this.bridgeRetryAttempt = 0
+          this.onLog?.(`oc-quota: Chat UI bridge listening on ${state.url}`)
+        }
         this.emitChange()
       })
       .catch((error: unknown) => {
@@ -2432,6 +2466,10 @@ export class PoolService {
     if (this.watchTimer) {
       clearTimeout(this.watchTimer)
       this.watchTimer = null
+    }
+    if (this.bridgeRetryTimer) {
+      clearTimeout(this.bridgeRetryTimer)
+      this.bridgeRetryTimer = null
     }
     this.closeWatchers()
     this.closeTabBridges()

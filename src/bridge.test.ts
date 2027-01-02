@@ -345,6 +345,7 @@ test('PoolBridge reports a bind error instead of throwing and can retry on anoth
     assert.equal(state.listening, false)
     assert.equal(state.port, busyPort)
     assert.match(state.error ?? '', /already in use/)
+    assert.equal(bridge.getStartErrorCode(), 'EADDRINUSE')
     await bridge.stop()
     const retried = new PoolBridge({
       port: 0,
@@ -356,6 +357,7 @@ test('PoolBridge reports a bind error instead of throwing and can retry on anoth
     const retriedState = await retried.start()
     assert.equal(retriedState.listening, true)
     assert.equal(retriedState.error, null)
+    assert.equal(retried.getStartErrorCode(), null)
     await retried.stop()
   } finally {
     await new Promise<void>((resolve) => busy.close(() => resolve()))
@@ -782,6 +784,11 @@ test('PoolBridge retries a proxy handshake on the new sticky proxy after rotatio
     await waitFor(() => {
       assert.equal(heldSockets, 1)
     })
+    // A request still dialing its upstream proxy blocks rotation just like an
+    // established tunnel, and stops blocking once the pending window expires.
+    assert.equal(bridge.hasBusyProxiedTunnels(50, 5000), true)
+    assert.equal(bridge.nextProxiedQuietIn(50), null)
+    assert.equal(bridge.hasBusyProxiedTunnels(50, 1000, Date.now() + 5000), false)
     activeKey = keyB
     bridge.closeTunnelsExceptProxy(keyB)
     const tunnel = await pending

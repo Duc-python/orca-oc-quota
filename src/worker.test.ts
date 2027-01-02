@@ -1582,6 +1582,49 @@ test('worker auto-applies and restores the Orca Environment line through the loc
   }
 })
 
+test('pool service retries binding the bridge port while a previous worker releases it', async () => {
+  const fixture = makeFixture(['127.0.0.1:18081', '127.0.0.1:18082'])
+  const busy = net.createServer()
+  await new Promise<void>((resolve) => busy.listen(0, '127.0.0.1', () => resolve()))
+  const address = busy.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  let busyClosed = false
+  const closeBusy = (): Promise<void> => {
+    if (busyClosed) return Promise.resolve()
+    busyClosed = true
+    return new Promise<void>((resolve) => busy.close(() => resolve()))
+  }
+  const logs: string[] = []
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: port,
+    autoScanMinutes: 0,
+    useEnvironment: false,
+    onLog: (line) => logs.push(line)
+  })
+  try {
+    const failed = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.match(snap.bridge.error ?? '', /already in use/)
+      return snap
+    })
+    assert.equal(failed.bridge.listening, false)
+    await closeBusy()
+    const ready = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.bridge.listening, true)
+      return snap
+    })
+    assert.equal(ready.bridge.port, port)
+    assert.equal(ready.bridge.error, null)
+    assert.equal(logs.filter((line) => line.includes('already in use')).length, 1)
+  } finally {
+    await service.dispose()
+    await closeBusy()
+    fixture.cleanup()
+  }
+})
+
 test('worker caps large proxy snapshots and searches the full pool by key', async () => {
   const proxies: string[] = []
   for (let i = 0; i < 60; i++) proxies.push(`http://user:pass@127.0.0.1:${19000 + i}`)

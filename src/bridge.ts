@@ -683,9 +683,13 @@ export class PoolBridge {
   private cancelStart: (() => void) | null = null
   private state: BridgeState
   private readonly tunnels = new Set<ActiveTunnel>()
-  private readonly pendingProxyRoutes = new Map<AbortController, string>()
+  private readonly pendingProxyRoutes = new Map<
+    AbortController,
+    { proxyKey: string; startedAt: number }
+  >()
   private routeEpoch = 0
   private stopped = false
+  private startErrorCode: string | null = null
 
   constructor(options: BridgeOptions) {
     this.host = options.host ?? '127.0.0.1'
@@ -731,9 +735,14 @@ export class PoolBridge {
     }
   }
 
+  getStartErrorCode(): string | null {
+    return this.startErrorCode
+  }
+
   async start(): Promise<BridgeState> {
     if (this.server) return this.getState()
     this.stopped = false
+    this.startErrorCode = null
     this.state = this.freshState()
     const port = this.configuredPort
     const server = net.createServer((socket) => {
@@ -761,6 +770,7 @@ export class PoolBridge {
         }
         if (error) {
           const code = (error as NodeJS.ErrnoException | null)?.code
+          this.startErrorCode = code ?? null
           this.state.listening = false
           this.state.error =
             code === 'EADDRINUSE'
@@ -787,6 +797,7 @@ export class PoolBridge {
           this.state.port = address.port
           this.state.url = `http://${this.host}:${address.port}`
         }
+        this.startErrorCode = null
         this.state.listening = true
         this.state.error = null
         resolve()
@@ -856,8 +867,8 @@ export class PoolBridge {
   }
 
   private abortPendingProxyRoutes(keepProxyKey?: string): void {
-    for (const [controller, proxyKey] of [...this.pendingProxyRoutes]) {
-      if (keepProxyKey !== undefined && proxyKey === keepProxyKey) continue
+    for (const [controller, entry] of [...this.pendingProxyRoutes]) {
+      if (keepProxyKey !== undefined && entry.proxyKey === keepProxyKey) continue
       this.pendingProxyRoutes.delete(controller)
       controller.abort()
     }
@@ -909,6 +920,11 @@ export class PoolBridge {
    * automatic rotation.
    */
   hasBusyProxiedTunnels(idleMs: number, pendingMaxMs = 300000, now = Date.now()): boolean {
+    for (const route of this.pendingProxyRoutes.values()) {
+      // A request still dialing its upstream proxy is in flight even though no
+      // relay tunnel exists yet.
+      if (now - route.startedAt < pendingMaxMs) return true
+    }
     for (const tunnel of this.tunnels) {
       if (tunnel.entry.direct || tunnel.entry.bypass) continue
       const last = Math.max(tunnel.startedAt, tunnel.lastClientAt, tunnel.lastUpstreamAt)
@@ -929,6 +945,7 @@ export class PoolBridge {
    * exactly when a gap opens instead of polling past it.
    */
   nextProxiedQuietIn(idleMs: number, now = Date.now()): number | null {
+    if (this.pendingProxyRoutes.size > 0) return null
     let latest = 0
     for (const tunnel of this.tunnels) {
       if (tunnel.entry.direct || tunnel.entry.bypass) continue
@@ -1159,7 +1176,7 @@ export class PoolBridge {
         const chosen = proxy
         exclude.add(chosen.key)
         const controller = new AbortController()
-        this.pendingProxyRoutes.set(controller, chosen.key)
+        this.pendingProxyRoutes.set(controller, { proxyKey: chosen.key, startedAt: Date.now() })
         try {
           const opened = await connectThroughProxy(
             chosen,
@@ -1170,7 +1187,10 @@ export class PoolBridge {
           if (this.routeEpoch !== routeEpoch) {
             if (!opened.socket.destroyed) opened.socket.destroy()
             exclude.delete(chosen.key)
-            if (this.stopped || client.destroyed) return
+            if (this.stopped || client.destroyed) {
+              if (!client.destroyed) client.destroy()
+              return
+            }
             rotationRetries++
             continue
           }
@@ -1179,7 +1199,10 @@ export class PoolBridge {
         } catch (error) {
           if (this.routeEpoch !== routeEpoch) {
             exclude.delete(chosen.key)
-            if (this.stopped || client.destroyed) return
+            if (this.stopped || client.destroyed) {
+              if (!client.destroyed) client.destroy()
+              return
+            }
             rotationRetries++
             continue
           }
