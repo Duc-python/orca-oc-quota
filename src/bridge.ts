@@ -162,9 +162,26 @@ function parseAuthority(authority: string, defaultPort: number): { host: string;
   return { host, port }
 }
 
-function connectTcp(host: string, port: number, useTls: boolean, timeoutMs = 10000): Promise<net.Socket> {
+function routeAbortError(): Error {
+  const error = new Error('route aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function connectTcp(
+  host: string,
+  port: number,
+  useTls: boolean,
+  timeoutMs = 10000,
+  signal?: AbortSignal
+): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(routeAbortError())
+      return
+    }
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
     const socket = useTls
       ? tls.connect({
           host,
@@ -176,11 +193,12 @@ function connectTcp(host: string, port: number, useTls: boolean, timeoutMs = 100
     const finish = (error?: Error): void => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       socket.removeListener(useTls ? 'secureConnect' : 'connect', onReady)
       socket.removeListener('error', onError)
       if (error) {
-        socket.destroy()
+        if (!socket.destroyed) socket.destroy()
         reject(error)
       } else {
         resolve(socket)
@@ -188,9 +206,11 @@ function connectTcp(host: string, port: number, useTls: boolean, timeoutMs = 100
     }
     const onReady = (): void => finish()
     const onError = (error: Error): void => finish(error)
-    const timer = setTimeout(() => finish(new Error('connect timeout')), timeoutMs)
+    const onAbort = (): void => finish(routeAbortError())
+    timer = setTimeout(() => finish(new Error('connect timeout')), timeoutMs)
     socket.once(useTls ? 'secureConnect' : 'connect', onReady)
     socket.once('error', onError)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
@@ -364,12 +384,21 @@ async function connectThroughHttpProxy(
   pass: string,
   host: string,
   port: number,
-  useTls: boolean
+  useTls: boolean,
+  signal?: AbortSignal
 ): Promise<{ socket: net.Socket; leftover: Buffer }> {
   const proxyHost = stripBrackets(url.hostname)
   const proxyPort = Number(url.port || (useTls ? 443 : 80))
-  const socket = await connectTcp(proxyHost, proxyPort, useTls)
+  const socket = await connectTcp(proxyHost, proxyPort, useTls, 10000, signal)
+  if (signal?.aborted) {
+    if (!socket.destroyed) socket.destroy()
+    throw routeAbortError()
+  }
   const reader = new SocketReader(socket)
+  const onAbort = (): void => {
+    if (!socket.destroyed) socket.destroy()
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     const target = formatHostPort(host, port)
     const auth =
@@ -382,6 +411,7 @@ async function connectThroughHttpProxy(
     const head = (
       await readProxyStep(() => reader.readUntil(Buffer.from('\r\n\r\n')))
     ).toString('latin1')
+    if (signal?.aborted) throw routeAbortError()
     const status = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/i.exec(head)
     if (!status) throw new TargetConnectError('invalid upstream proxy reply')
     if (status[1] !== '200') {
@@ -393,8 +423,10 @@ async function connectThroughHttpProxy(
     return { socket, leftover: reader.release() }
   } catch (error) {
     reader.release()
-    socket.destroy()
-    throw error
+    if (!socket.destroyed) socket.destroy()
+    throw signal?.aborted ? routeAbortError() : error
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -403,7 +435,8 @@ async function connectThroughSocks5(
   user: string,
   pass: string,
   host: string,
-  port: number
+  port: number,
+  signal?: AbortSignal
 ): Promise<{ socket: net.Socket; leftover: Buffer }> {
   let address: Buffer
   try {
@@ -411,8 +444,22 @@ async function connectThroughSocks5(
   } catch (error) {
     throw new TargetConnectError(errorMessage(error))
   }
-  const socket = await connectTcp(stripBrackets(url.hostname), Number(url.port || 1080), false)
+  const socket = await connectTcp(
+    stripBrackets(url.hostname),
+    Number(url.port || 1080),
+    false,
+    10000,
+    signal
+  )
+  if (signal?.aborted) {
+    if (!socket.destroyed) socket.destroy()
+    throw routeAbortError()
+  }
   const reader = new SocketReader(socket)
+  const onAbort = (): void => {
+    if (!socket.destroyed) socket.destroy()
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     const methods = user || pass ? [0x00, 0x02] : [0x00]
     socket.write(Buffer.from([0x05, methods.length, ...methods]))
@@ -447,11 +494,14 @@ async function connectThroughSocks5(
       const length = await readProxyStep(() => reader.readExact(1))
       await readProxyStep(() => reader.readExact(length[0] + 2))
     } else throw new TargetConnectError('invalid SOCKS5 bound address')
+    if (signal?.aborted) throw routeAbortError()
     return { socket, leftover: reader.release() }
   } catch (error) {
     reader.release()
-    socket.destroy()
-    throw error
+    if (!socket.destroyed) socket.destroy()
+    throw signal?.aborted ? routeAbortError() : error
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -460,12 +510,27 @@ async function connectThroughSocks4(
   user: string,
   host: string,
   port: number,
-  socks4a: boolean
+  socks4a: boolean,
+  signal?: AbortSignal
 ): Promise<{ socket: net.Socket; leftover: Buffer }> {
   const ipv4 = parseIpv4(host)
   if (!ipv4 && !socks4a) throw new TargetConnectError('SOCKS4 requires an IPv4 target')
-  const socket = await connectTcp(stripBrackets(url.hostname), Number(url.port || 1080), false)
+  const socket = await connectTcp(
+    stripBrackets(url.hostname),
+    Number(url.port || 1080),
+    false,
+    10000,
+    signal
+  )
+  if (signal?.aborted) {
+    if (!socket.destroyed) socket.destroy()
+    throw routeAbortError()
+  }
   const reader = new SocketReader(socket)
+  const onAbort = (): void => {
+    if (!socket.destroyed) socket.destroy()
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     const parts: Buffer[] = [Buffer.from([0x04, 0x01]), portBytes(port)]
     if (ipv4) {
@@ -478,18 +543,22 @@ async function connectThroughSocks4(
     socket.write(Buffer.concat(parts))
     const reply = await readProxyStep(() => reader.readExact(8))
     if (reply[1] !== 0x5a) throw new TargetConnectError(`SOCKS4 CONNECT failed (${reply[1]})`)
+    if (signal?.aborted) throw routeAbortError()
     return { socket, leftover: reader.release() }
   } catch (error) {
     reader.release()
-    socket.destroy()
-    throw error
+    if (!socket.destroyed) socket.destroy()
+    throw signal?.aborted ? routeAbortError() : error
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
   }
 }
 
 export async function connectThroughProxy(
   proxy: BridgeProxy,
   host: string,
-  port: number
+  port: number,
+  signal?: AbortSignal
 ): Promise<{ socket: net.Socket; leftover: Buffer }> {
   let url: URL
   try {
@@ -501,13 +570,13 @@ export async function connectThroughProxy(
   const user = url.username ? decodeURIComponent(url.username) : ''
   const pass = url.password ? decodeURIComponent(url.password) : ''
   if (scheme === 'http' || scheme === 'https') {
-    return connectThroughHttpProxy(url, user, pass, host, port, scheme === 'https')
+    return connectThroughHttpProxy(url, user, pass, host, port, scheme === 'https', signal)
   }
   if (scheme === 'socks5' || scheme === 'socks5h') {
-    return connectThroughSocks5(url, user, pass, host, port)
+    return connectThroughSocks5(url, user, pass, host, port, signal)
   }
   if (scheme === 'socks4' || scheme === 'socks4a') {
-    return connectThroughSocks4(url, user, host, port, scheme === 'socks4a')
+    return connectThroughSocks4(url, user, host, port, scheme === 'socks4a', signal)
   }
   throw new Error(`unsupported upstream proxy scheme: ${scheme}`)
 }
@@ -614,6 +683,8 @@ export class PoolBridge {
   private cancelStart: (() => void) | null = null
   private state: BridgeState
   private readonly tunnels = new Set<ActiveTunnel>()
+  private readonly pendingProxyRoutes = new Map<AbortController, string>()
+  private routeEpoch = 0
   private stopped = false
 
   constructor(options: BridgeOptions) {
@@ -784,7 +855,17 @@ export class PoolBridge {
     this.state.activeTunnels = 0
   }
 
+  private abortPendingProxyRoutes(keepProxyKey?: string): void {
+    for (const [controller, proxyKey] of [...this.pendingProxyRoutes]) {
+      if (keepProxyKey !== undefined && proxyKey === keepProxyKey) continue
+      this.pendingProxyRoutes.delete(controller)
+      controller.abort()
+    }
+  }
+
   closeTunnels(): void {
+    this.routeEpoch++
+    this.abortPendingProxyRoutes()
     const active = [...this.tunnels]
     this.tunnels.clear()
     this.state.activeTunnels = 0
@@ -797,14 +878,17 @@ export class PoolBridge {
   }
 
   /**
-   * Close proxied tunnels still using one upstream proxy, leaving bypass/direct
-   * connections and any tunnel already moved to a newer proxy untouched.
+   * Close proxied tunnels not using the new sticky proxy, leaving bypass/direct
+   * connections and any tunnel already on the new proxy untouched. In-flight
+   * proxy handshakes for older proxies are aborted so they retry on the new one.
    */
-  closeTunnelsForProxy(proxyKey: string): number {
+  closeTunnelsExceptProxy(proxyKey: string): number {
+    this.routeEpoch++
+    this.abortPendingProxyRoutes(proxyKey)
     let closed = 0
     for (const tunnel of [...this.tunnels]) {
       if (tunnel.entry.direct || tunnel.entry.bypass) continue
-      if (tunnel.entry.proxyKey !== proxyKey) continue
+      if (tunnel.entry.proxyKey === proxyKey) continue
       this.tunnels.delete(tunnel)
       tunnel.entry.active = false
       if (!tunnel.client.destroyed) tunnel.client.destroy()
@@ -819,11 +903,12 @@ export class PoolBridge {
   }
 
   /**
-   * True while a proxied tunnel is handling a request: bytes moved recently or
-   * the client sent data more recently than the server answered (response
-   * pending/streaming). Used to delay automatic rotation until a quiet point.
+   * True while a proxied tunnel is handling a request: bytes moved within the
+   * request-gap window or the client sent data more recently than the server
+   * answered (response pending). A short gap between requests is enough for an
+   * automatic rotation.
    */
-  hasBusyProxiedTunnels(idleMs: number, pendingMaxMs = 30000, now = Date.now()): boolean {
+  hasBusyProxiedTunnels(idleMs: number, pendingMaxMs = 300000, now = Date.now()): boolean {
     for (const tunnel of this.tunnels) {
       if (tunnel.entry.direct || tunnel.entry.bypass) continue
       const last = Math.max(tunnel.startedAt, tunnel.lastClientAt, tunnel.lastUpstreamAt)
@@ -835,6 +920,23 @@ export class PoolBridge {
       }
     }
     return false
+  }
+
+  /**
+   * Milliseconds until all recently-active proxied tunnels reach the quiet gap
+   * threshold, or null when no tunnel has recent bytes (for example because a
+   * request is still awaiting its first response byte). Used to wake rotation
+   * exactly when a gap opens instead of polling past it.
+   */
+  nextProxiedQuietIn(idleMs: number, now = Date.now()): number | null {
+    let latest = 0
+    for (const tunnel of this.tunnels) {
+      if (tunnel.entry.direct || tunnel.entry.bypass) continue
+      const last = Math.max(tunnel.startedAt, tunnel.lastClientAt, tunnel.lastUpstreamAt)
+      if (now - last < idleMs) latest = Math.max(latest, last)
+    }
+    if (latest === 0) return null
+    return Math.max(1, latest + idleMs - now)
   }
 
   private async handleClient(client: net.Socket): Promise<void> {
@@ -1025,8 +1127,11 @@ export class PoolBridge {
     const failedProxies: string[] = []
     let lastError = 'no upstream proxy available'
     let blockedByPool = false
+    let attempt = 0
+    let rotationRetries = 0
 
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    while (attempt < MAX_ATTEMPTS && rotationRetries < MAX_ATTEMPTS) {
+      const routeEpoch = this.routeEpoch
       const picked = this.pickProxy(exclude)
       let proxy = picked.proxy
       let direct = false
@@ -1053,11 +1158,31 @@ export class PoolBridge {
       } else if (proxy) {
         const chosen = proxy
         exclude.add(chosen.key)
+        const controller = new AbortController()
+        this.pendingProxyRoutes.set(controller, chosen.key)
         try {
-          const opened = await connectThroughProxy(chosen, request.targetHost, request.targetPort)
+          const opened = await connectThroughProxy(
+            chosen,
+            request.targetHost,
+            request.targetPort,
+            controller.signal
+          )
+          if (this.routeEpoch !== routeEpoch) {
+            if (!opened.socket.destroyed) opened.socket.destroy()
+            exclude.delete(chosen.key)
+            if (this.stopped || client.destroyed) return
+            rotationRetries++
+            continue
+          }
           upstream = opened.socket
           leftover = opened.leftover
         } catch (error) {
+          if (this.routeEpoch !== routeEpoch) {
+            exclude.delete(chosen.key)
+            if (this.stopped || client.destroyed) return
+            rotationRetries++
+            continue
+          }
           lastError = shortError(error)
           failedProxies.push(chosen.key)
           this.onProxyFailure(chosen.key, `bridge: ${lastError}`, {
@@ -1068,7 +1193,10 @@ export class PoolBridge {
             sendProxyError(client, 503, 'Service Unavailable', 'bridge stopped')
             return
           }
+          attempt++
           continue
+        } finally {
+          this.pendingProxyRoutes.delete(controller)
         }
       } else {
         break

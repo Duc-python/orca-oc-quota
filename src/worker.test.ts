@@ -1042,7 +1042,7 @@ test('auto-rotate interval and background scan timers are scheduled and cleared 
   }
 })
 
-test('timed auto-rotate waits for active proxied traffic to go idle before rotating', async () => {
+test('timed auto-rotate waits while requests are active and uses the first gap', async () => {
   const upstreamA = await startFakeHttpProxy()
   const upstreamB = await startFakeHttpProxy()
   const keyA = `127.0.0.1:${upstreamA.port}`
@@ -1055,7 +1055,7 @@ test('timed auto-rotate waits for active proxied traffic to go idle before rotat
     autoRotate: 'interval',
     autoRotateMinutes: 1,
     autoRotateIntervalMs: 120,
-    autoRotateIdleMs: 150,
+    autoRotateGapMs: 150,
     autoRotateIdlePollMs: 30,
     onLog: (line) => logs.push(line)
   })
@@ -1079,7 +1079,7 @@ test('timed auto-rotate waits for active proxied traffic to go idle before rotat
       assert.equal(await tunnel.nextData(), 'chunk')
       const current = service.snapshot()
       assert.equal(current.nextProxyKey, keyA)
-      if ((current.autoRotate.lastReason ?? '').includes('waiting for OpenCode requests')) {
+      if ((current.autoRotate.lastReason ?? '').includes('waiting for a gap in OpenCode requests')) {
         sawWaiting = true
       }
       await new Promise((resolve) => setTimeout(resolve, 35))
@@ -1105,7 +1105,7 @@ test('timed auto-rotate waits for active proxied traffic to go idle before rotat
   }
 })
 
-test('timed auto-rotate waits while a structured chat session is working', async () => {
+test('timed auto-rotate uses a request gap even while a structured chat session is working', async () => {
   const upstreamA = await startFakeHttpProxy()
   const upstreamB = await startFakeHttpProxy()
   const keyA = `127.0.0.1:${upstreamA.port}`
@@ -1118,7 +1118,7 @@ test('timed auto-rotate waits while a structured chat session is working', async
     autoRotate: 'interval',
     autoRotateMinutes: 1,
     autoRotateIntervalMs: 100,
-    autoRotateIdleMs: 50,
+    autoRotateGapMs: 80,
     autoRotateIdlePollMs: 20,
     onLog: (line) => logs.push(line)
   })
@@ -1135,13 +1135,9 @@ test('timed auto-rotate waits while a structured chat session is working', async
     tunnel.close()
     await tunnel.closed
 
+    // A working session still has gaps between individual requests; rotate at
+    // the first one instead of waiting for the whole turn to finish.
     service.handleAgentStatus({ state: 'working', paneKey, sessionId: 'ses_working' })
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    const waiting = service.snapshot()
-    assert.equal(waiting.nextProxyKey, keyA)
-    assert.match(waiting.autoRotate.lastReason ?? '', /waiting for OpenCode requests to finish/)
-
-    service.handleAgentStatus({ state: 'done', paneKey, sessionId: 'ses_working' })
     const rotated = await waitFor(() => {
       const snap = service.snapshot()
       assert.equal(snap.nextProxyKey, keyB)
@@ -1149,6 +1145,133 @@ test('timed auto-rotate waits while a structured chat session is working', async
     }, 3000)
     assert.match(rotated.autoRotate.lastReason ?? '', /^interval → /)
     assert.ok(logs.some((line) => line.includes('auto-rotated proxy (interval)')))
+  } finally {
+    await service.dispose()
+    fixture.cleanup()
+    await upstreamA.close()
+    await upstreamB.close()
+  }
+})
+
+test('manual rotate cancels a pending timed auto-rotate retry', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  const fixture = makeFixture([keyA, keyB])
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: 0,
+    autoRotate: 'interval',
+    autoRotateMinutes: 1,
+    autoRotateIntervalMs: 350,
+    autoRotateGapMs: 60,
+    autoRotateIdlePollMs: 20
+  })
+  try {
+    const bridgeUrl = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.bridge.listening, true)
+      return snap.bridge.url
+    })
+    const tunnel = await openBridgeTunnel(bridgeUrl, 'api.example.com:443')
+    let sawWaiting = false
+    const until = Date.now() + 2000
+    while (Date.now() < until && !sawWaiting) {
+      tunnel.write('busy')
+      assert.equal(await tunnel.nextData(), 'busy')
+      const current = service.snapshot()
+      if ((current.autoRotate.lastReason ?? '').includes('waiting for a gap in OpenCode requests')) {
+        sawWaiting = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.equal(sawWaiting, true)
+    assert.equal(service.snapshot().nextProxyKey, keyA)
+
+    const manual = await service.rotate()
+    assert.equal(manual.rotatedTo, keyB)
+    assert.match(service.snapshot().autoRotate.lastReason ?? '', /^manual rotate → /)
+    await tunnel.closed
+
+    // Fresh traffic on the new proxy would let an uncancelled pending retry
+    // rotate a second time as soon as the request gap opens.
+    const next = await openBridgeTunnel(bridgeUrl, 'api.example.com:443')
+    next.write('new')
+    assert.equal(await next.nextData(), 'new')
+    next.close()
+    await next.closed
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const stable = service.snapshot()
+    assert.equal(stable.nextProxyKey, keyB)
+    assert.match(stable.autoRotate.lastReason ?? '', /^manual rotate → /)
+  } finally {
+    await service.dispose()
+    fixture.cleanup()
+    await upstreamA.close()
+    await upstreamB.close()
+  }
+})
+
+test('editing interval minutes keeps a pending turn-end rotation pending', async () => {
+  const upstreamA = await startFakeHttpProxy()
+  const upstreamB = await startFakeHttpProxy()
+  const keyA = `127.0.0.1:${upstreamA.port}`
+  const keyB = `127.0.0.1:${upstreamB.port}`
+  const fixture = makeFixture([keyA, keyB])
+  const service = new PoolService({
+    configDir: fixture.dir,
+    bridgePort: 0,
+    autoRotate: 'turn',
+    autoRotateMinutes: 10,
+    autoRotateGapMs: 60,
+    autoRotateIdlePollMs: 20
+  })
+  try {
+    const bridgeUrl = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.bridge.listening, true)
+      return snap.bridge.url
+    })
+    const tunnel = await openBridgeTunnel(bridgeUrl, 'api.example.com:443')
+    tunnel.write('hello')
+    assert.equal(await tunnel.nextData(), 'hello')
+    service.handleAgentStatus({
+      state: 'done',
+      paneKey: 'structured-agent-session-11111111-1111-4111-8111-111111111111:turn-1'
+    })
+
+    // Keep traffic flowing across the 1.2s turn-end grace timer so the turn
+    // rotation enters the waiting-for-gap state instead of rotating yet.
+    let waiting = false
+    const until = Date.now() + 2500
+    while (Date.now() < until && !waiting) {
+      tunnel.write('still-busy')
+      assert.equal(await tunnel.nextData(), 'still-busy')
+      const snap = service.snapshot()
+      if ((snap.autoRotate.lastReason ?? '').includes('waiting for a gap in OpenCode requests')) {
+        waiting = true
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.equal(waiting, true)
+    assert.equal(service.snapshot().nextProxyKey, keyA)
+
+    const updated = service.configure({ autoRotateMinutes: 20 })
+    assert.equal(updated.autoRotate.mode, 'turn')
+    assert.equal(updated.autoRotate.intervalMinutes, 20)
+    assert.match(updated.autoRotate.lastReason ?? '', /waiting for a gap in OpenCode requests/)
+
+    const rotated = await waitFor(() => {
+      const snap = service.snapshot()
+      assert.equal(snap.nextProxyKey, keyB)
+      assert.match(snap.autoRotate.lastReason ?? '', /^turn end → /)
+      return snap
+    }, 3000)
+    assert.ok(rotated.autoRotate.lastAt !== null)
+    await tunnel.closed
   } finally {
     await service.dispose()
     fixture.cleanup()

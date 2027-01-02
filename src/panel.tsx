@@ -160,9 +160,7 @@ async function saveAutoRotateTimer(enabled: boolean): Promise<void> {
         autoRotate: {
           ...current.autoRotate,
           mode: enabled ? 'interval' : 'off',
-          nextAt: enabled
-            ? Date.now() + current.autoRotate.intervalMinutes * 60000
-            : null
+          nextAt: enabled ? current.autoRotate.nextAt : null
         }
       })
     }
@@ -193,11 +191,7 @@ async function saveAutoRotateMinutes(rawValue?: string): Promise<void> {
         ...latest,
         autoRotate: {
           ...latest.autoRotate,
-          intervalMinutes: minutes,
-          nextAt:
-            latest.autoRotate.mode === 'interval'
-              ? Date.now() + minutes * 60000
-              : latest.autoRotate.nextAt
+          intervalMinutes: minutes
         }
       })
     }
@@ -412,6 +406,7 @@ function removeProxy(key: string): void {
 
 /** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
+  set(rotateMinutesDraft, null)
   ctx.subscriptions.push(
     plugin.on('pool.changed', (payload) => {
       set(snapshot, payload)
@@ -677,8 +672,8 @@ export default function Panel() {
             </Button>
           </Row>
           <Text muted size="xs">
-            Timed rotation waits until active OpenCode requests finish before switching proxy, so
-            responses are not interrupted.
+            Timed rotation switches at the first gap between OpenCode requests so active responses
+            are not interrupted.
           </Text>
           <Text muted size="xs">
             {`Direct bypass (no proxy): localhost/LAN${

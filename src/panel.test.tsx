@@ -231,12 +231,19 @@ test('panel toggles timed rotation and saves the interval', async () => {
   await view.toggle({ role: 'switch', label: 'Rotate on a timer' })
   assert.equal(host.data().settings.autoRotate, 'interval')
   assert.ok(view.find({ text: /Auto-rotate: Every 10 min/ }))
+  // The panel must not invent a next-run time; only the worker snapshot sets it.
+  assert.equal(view.find({ text: /Auto-rotate: Every 10 min · next/ }), null)
 
   await view.type({ label: 'Rotate every (minutes)' }, '15', { replace: true })
   await view.press({ role: 'button', text: 'Save interval' })
   assert.equal(host.data().settings.autoRotateMinutes, 15)
   assert.ok(view.find({ text: /Auto-rotate: Every 15 min/ }))
+  assert.equal(view.find({ text: /Auto-rotate: Every 15 min · next/ }), null)
   assert.equal(view.valueOf({ label: 'Rotate every (minutes)' }), '15')
+
+  // Saving the same value must not fabricate a new next-run time either.
+  await view.press({ role: 'button', text: 'Save interval' })
+  assert.equal(view.find({ text: /Auto-rotate: Every 15 min · next/ }), null)
 
   await view.type({ label: 'Rotate every (minutes)' }, '0', { replace: true })
   await view.press({ role: 'button', text: 'Save interval' })

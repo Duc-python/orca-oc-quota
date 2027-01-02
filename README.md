@@ -20,8 +20,8 @@ ephemeral loopback bridge pinned to a dedicated ready proxy. The plugin contribu
 - commands: **oc-quota: Probe proxies**, **oc-quota: Rotate proxy**, **oc-quota: Reload pool** and
   **oc-quota: Check exit IP**;
 - optional **auto-rotate** (after each agent turn or every N minutes, toggleable and configurable
-  in the panel), which waits for active OpenCode requests to finish before switching proxy so
-  streams are not interrupted; direct **bypass** for localhost/LAN and telemetry/registry hosts,
+  in the panel), which switches at the first short gap in proxied OpenCode requests instead of
+  waiting for the whole turn to finish; direct **bypass** for localhost/LAN and telemetry/registry hosts,
   a **background TCP scan**, and desktop **notifications** when the bridge marks a failing proxy
   dead and fails over.
 
@@ -121,15 +121,15 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
   proxy queued for a manual **Launch OpenCode through proxy**), never a URL or credentials. Its
   controls:
   - **Rotate proxy** advances the pointer from the sticky proxy to the next ready (not cooling)
-    proxy, persists the cursor to `state.json` under the state lock, and closes main-bridge
-    tunnels still using the old proxy so the next Chat UI request reconnects through the new
+    proxy, persists the cursor to `state.json` under the state lock, and closes proxied
+    main-bridge tunnels not using the new proxy so the next Chat UI request reconnects through the new
     proxy. Per-tab terminal bridges keep their dedicated proxies. A single chat session normally
     uses only the sticky proxy for all its connections until rotate, reload, auto-rotate or
     failure.
   - **Rotate on a timer** switches timed auto-rotation on/off (`autoRotate` = `interval` or
     `off`); **Rotate every (minutes)** sets `autoRotateMinutes` (whole minutes, 1–1440) and has a
-    **Save interval** button. Timed rotation only switches at an idle moment, after active
-    OpenCode requests finish, so it does not interrupt streaming responses.
+    **Save interval** button. Timed rotation switches at the first short gap with no active
+    proxied OpenCode request rather than waiting for the whole turn to become idle.
   - **Launch OpenCode through proxy** opens OpenCode in **Orca Chat UI (structured chat)** in the
     focused workspace — not a terminal — and brings it to focus. The worker resolves the focused
     workspace with `workspace.readContext` and runs Orca's CLI
@@ -230,8 +230,8 @@ Open the **oc-quota Pool** panel from Orca's Plugins page. Every control is in E
 | `bridgePort` | integer 1024–65535 | `43128` | Loopback port of the main Chat UI bridge. Changing it restarts the bridge and automatically updates the Orca Environment line while **Use Environment line** is on. Terminal tab bridges always use ephemeral ports. |
 | `bypassHosts` | string | `*.posthog.com,models.dev,registry.npmjs.org,*.sentry.io` | Comma/whitespace-separated host patterns (wildcards `*` and `?` allowed) that the bridge dials directly instead of through the pool. Localhost, single-label names and LAN/private addresses are always direct. Empty disables the extra patterns but never localhost/LAN. |
 | `useEnvironment` | boolean | `true` | One switch for the Environment line: when on, automatically apply the bridge Environment line to Orca's `opencode`/`opencode2` settings and fresh terminal launches; when off, automatically restore the previous Orca values and leave launches untouched. |
-| `autoRotate` | `off` \| `turn` \| `interval` | `off` | Automatically rotate the main Chat UI bridge: off, after each OpenCode agent turn ends, or every `autoRotateMinutes`. Only rotates after proxied bridge traffic since the last rotation and when at least two proxies are ready. Scheduled rotations wait until active OpenCode requests finish. The panel switch **Rotate on a timer** toggles `interval`/`off`. |
-| `autoRotateMinutes` | integer 1–1440 | `10` | Timed-rotation interval in minutes used when `autoRotate` is `interval`. The rotation happens at the first idle moment after the interval elapses, then the next interval is counted from there. Editable in the panel as **Rotate every (minutes)**. |
+| `autoRotate` | `off` \| `turn` \| `interval` | `off` | Automatically rotate the main Chat UI bridge: off, after each OpenCode agent turn ends, or every `autoRotateMinutes`. Only rotates after proxied bridge traffic since the last rotation and when at least two proxies are ready. Scheduled rotations wait for a short gap with no active proxied OpenCode request; they do not wait for the whole agent turn to finish. The panel switch **Rotate on a timer** toggles `interval`/`off`. |
+| `autoRotateMinutes` | integer 1–1440 | `10` | Timed-rotation interval in minutes used when `autoRotate` is `interval`. After the interval elapses, the rotation happens at the first gap in OpenCode requests, then the next interval is counted from there. Editable in the panel as **Rotate every (minutes)**. |
 | `autoScanMinutes` | integer 0–1440 | `15` | Run the background TCP reachability scan on this interval in minutes. `0` turns the scheduled scan off. |
 | `notifyOnFailover` | boolean | `true` | Show an Orca desktop notification when the bridge marks a failing proxy dead and fails over. |
 | `autoContinueOnQuota` | boolean | `true` | When OpenCode reports a quota/rate limit and the Chat UI proxy rotates, send a continuation message to the interrupted Orca chat so it keeps working without a manual retry. |
@@ -360,11 +360,12 @@ binding is terminal-only) and do not fire `agent.launch.before`. Instead:
 
 **Rotate proxy** (panel button, command palette, or `pool.rotate`) advances the pointer from the
 current sticky proxy to the following ready proxy, persists it as the new sticky proxy, and calls
-`bridge.closeTunnelsForProxy(oldProxy)` on the **main** bridge. That destroys only the client and
-upstream sockets still pinned to the old proxy; bypass/direct connections and any tunnel already
-opened on the new proxy stay alive, and the next Chat UI request reconnects through the new proxy.
-Manual rotation and quota/dead-proxy rotation act immediately, so they can interrupt an in-flight
-Chat UI stream. **Reload** clears the sticky choice and re-reads the cursor from `state.json`.
+`bridge.closeTunnelsExceptProxy(newProxy)` on the **main** bridge. That destroys every proxied
+client/upstream socket not already on the new proxy (including leftovers from older or fallback
+proxies) and aborts in-flight proxy handshakes so they retry on the new sticky proxy. Bypass/direct
+connections and any tunnel already opened on the new proxy stay alive. Manual rotation and
+quota/dead-proxy rotation act immediately, so they can interrupt an in-flight Chat UI stream.
+**Reload** clears the sticky choice and re-reads the cursor from `state.json`.
 
 **Auto-rotate** (`autoRotate`, default `off`) automates main-bridge rotation. It is configurable in
 Orca Settings or directly in the panel with the **Rotate on a timer** switch and **Rotate every
@@ -374,10 +375,11 @@ Orca Settings or directly in the panel with the **Rotate on a timer** switch and
   event reports `state: "done"` for a structured chat session (pane key starting with
   `structured-agent-session-`) or for a terminal launched through the hook with a matching
   `terminalId`, the service arms a 1.2-second grace timer (coalescing quick consecutive events)
-  and then checks whether it is safe to rotate.
+  and then tries to rotate at the first request gap.
 - `interval` — every `autoRotateMinutes` minutes (1–1440, default 10). At each interval tick the
-  service tries to rotate; while OpenCode is busy it defers and retries until there is an idle
-  moment, then the next interval is counted from that rotation.
+  service tries to rotate; if proxied requests are active it defers and retries until the first
+  gap, then the next interval is counted from that completed rotation. It does **not** wait for
+  the whole agent turn or a structured chat session to leave `working`.
 
 Both modes rotate only when **proxied** bridge traffic occurred since the last rotation (bypassed
 or direct connections do not count) and at least **two** ready proxies exist. Otherwise they skip
@@ -385,18 +387,25 @@ and record why in `autoRotate.lastReason` (for example
 `turn end: no proxied traffic since last rotation` or `turn end: needs at least two ready proxies`),
 which is shown next to **Auto-rotate** in the panel.
 
-**Idle-safe rotation.** Before an automatic rotation the service checks that:
+**Gap-safe rotation.** Before an automatic rotation the service checks the main bridge for proxied
+tunnel activity:
 
-- no structured Chat UI session is in the `working` state (from `agent.status.changed`), and
-- the main bridge has no busy proxied tunnel: no recent bytes in either direction within the idle
-  window (2 seconds), and no request sent by the client that is still awaiting a response.
+- no proxied tunnel has relayed bytes in either direction within the last 400 ms (the request-gap
+  window), and
+- no proxied tunnel has a client request still awaiting its first response bytes (protected for up
+  to 5 minutes, so a model thinking before answering is not cut off).
 
-If either check is busy, the rotation is deferred (nothing is closed and the sticky proxy stays
-the same). The panel shows `... waiting for OpenCode requests to finish`, and the service polls
-again until the traffic is quiet. Once idle, it switches the sticky proxy synchronously, closes
-only the old proxy's tunnels, resets the traffic flag and updates `lastAt` / `lastReason`.
-Successful rotations log `auto-rotated proxy (...) to <key>`. Direct/bypass tunnels and terminal
-tab bridges are not auto-rotated or closed.
+Direct/bypass tunnels are ignored, and terminal tab bridges are never part of this check. If a
+request is in flight the rotation is deferred: nothing is closed and the sticky proxy stays the
+same. The panel shows `... waiting for a gap in OpenCode requests`. The service retries at the
+exact quiet deadline and immediately when a tunnel closes, so it rotates at the first short gap
+rather than waiting for the whole session to become idle. Once a gap is found it switches the
+sticky proxy synchronously before persisting the cursor, closes proxied tunnels not on the new
+proxy (aborting stale in-flight proxy connects so they retry on the new proxy), resets the traffic
+flag and updates `lastAt` / `lastReason`. A manual or quota rotation cancels any pending automatic
+retry and restarts the timed interval. Successful rotations log
+`auto-rotated proxy (...) to <key>`. Direct/bypass tunnels and terminal tab bridges are not
+auto-rotated or closed.
 
 **Background TCP scan** (`autoScanMinutes`, default 15, `0` = off) runs the same TCP
 reachability check as **Scan TCP** for every active proxy on that interval, but only when no probe
@@ -431,8 +440,15 @@ a longer timeout at lower concurrency; proxies that still do not answer are mark
 - **Auto-rotate per turn** depends on Orca delivering `agent.status.changed` `done` events for the
   tracked pane/terminal; terminal turns are only recognized when the event carries the recorded
   `terminalId`. Auto-rotate also stays idle when there has been no proxied bridge traffic since the
-  last rotation or fewer than two ready proxies remain, and defers while a structured chat session
-  is working or a proxied main-bridge request is still active.
+  last rotation or fewer than two ready proxies remain, and defers until a gap with no recent
+  proxied request bytes or pending first response.
+- **Gap detection is a timing heuristic over encrypted tunnels.** OpenCode's HTTPS traffic is an
+  opaque CONNECT byte stream, so the bridge cannot parse individual HTTP requests or know which
+  SSE stream is finished. A long streaming response that goes silent for longer than the 400 ms
+  gap (after its first response bytes, or after the 5-minute pending window) can look like a
+  request gap and be closed by an automatic rotation. Short pauses between requests are enough to
+  rotate. Use **Rotate on a timer** off (or rotate manually) when you need a strict guarantee that
+  no stream is ever interrupted.
 - **Bypass checks the target host and its DNS answers** (CONNECT host or absolute-URL host). The
   bridge dials bypassed hosts locally from the plugin worker (using the resolved local/private
   address when a hostname resolves only to such addresses). Directly dialed hosts are not
@@ -527,9 +543,9 @@ runs; the worker reloads on change.
 - **Auto-rotate never fires** — it is `off` by default; turn on **Rotate on a timer** in the panel
   (or set **Auto-rotate proxy** in Settings). It also requires proxied bridge traffic since the
   last rotation and at least two ready proxies. Check the line next to **Auto-rotate** in the panel
-  for the last reason; `waiting for OpenCode requests to finish` means a chat is still working or
-  a proxied request is active and rotation is intentionally deferred until the response finishes.
-  Per-turn mode only reacts to OpenCode Chat UI sessions or terminals launched through the hook;
+  for the last reason; `waiting for a gap in OpenCode requests` means a proxied request is active
+  and rotation is intentionally deferred until the traffic goes quiet. Per-turn mode only reacts to
+  OpenCode Chat UI sessions or terminals launched through the hook;
   manual **Rotate proxy** always works immediately while a second ready proxy exists. Auto-rotate
   only affects the main Chat UI bridge.
 - **Rotate proxy says "no proxy ready to rotate to (all cooling)"** — no other proxy is ready;

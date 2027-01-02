@@ -59,11 +59,11 @@ import type {
 
 const MAX_TAB_BRIDGES = 24
 const AUTO_TURN_GRACE_MS = 1200
-// Automatic rotation must not cut an active OpenCode request. It waits for
-// structured chat sessions to leave `working` and for recent proxy tunnel
-// bytes (or a pending response) to go quiet first.
-const AUTO_ROTATE_IDLE_MS = 2000
-const AUTO_ROTATE_PENDING_MS = 30000
+// Automatic rotation only needs a short gap between OpenCode requests: no
+// proxied tunnel bytes for this window and no request still awaiting its first
+// response. It does not wait for the whole agent turn to become idle.
+const AUTO_ROTATE_GAP_MS = 400
+const AUTO_ROTATE_PENDING_MS = 300000
 const AUTO_ROTATE_IDLE_POLL_MS = 300
 // The panel cannot render thousands of proxy cards or parse a huge snapshot at
 // startup. Keep the live snapshot small and offer a search RPC for the rest.
@@ -107,7 +107,7 @@ export type PoolServiceOptions = {
   autoRotate?: AutoRotateMode
   autoRotateMinutes?: number
   /** Test/tuning overrides for automatic rotation timing (milliseconds). */
-  autoRotateIdleMs?: number
+  autoRotateGapMs?: number
   autoRotateIdlePollMs?: number
   autoRotateIntervalMs?: number
   autoScanMinutes?: number
@@ -426,7 +426,7 @@ export class PoolService {
   private bypassMatcher: (host: string) => boolean
   private autoRotateMode: AutoRotateMode
   private autoRotateMinutes: number
-  private readonly autoRotateIdleMs: number
+  private readonly autoRotateGapMs: number
   private readonly autoRotateIdlePollMs: number
   private readonly autoRotateIntervalMsOverride: number | null
   private autoScanMinutes: number
@@ -460,7 +460,6 @@ export class PoolService {
   private autoTurnTimer: ReturnType<typeof setTimeout> | null = null
   private autoRotating = false
   private autoRotatePendingReason: 'turn end' | 'interval' | null = null
-  private workingChatSessions = new Set<string>()
   // Background TCP scan.
   private healthNextAt: number | null = null
   private healthTimer: ReturnType<typeof setTimeout> | null = null
@@ -518,8 +517,8 @@ export class PoolService {
     this.bypassMatcher = createBypassMatcher(this.bypassPatterns)
     this.autoRotateMode = normalizeAutoRotate(options.autoRotate)
     this.autoRotateMinutes = normalizeAutoRotateMinutes(options.autoRotateMinutes)
-    const idleMs = Number(options.autoRotateIdleMs ?? AUTO_ROTATE_IDLE_MS)
-    this.autoRotateIdleMs = Number.isFinite(idleMs) ? Math.max(0, Math.trunc(idleMs)) : AUTO_ROTATE_IDLE_MS
+    const gapMs = Number(options.autoRotateGapMs ?? AUTO_ROTATE_GAP_MS)
+    this.autoRotateGapMs = Number.isFinite(gapMs) ? Math.max(0, Math.trunc(gapMs)) : AUTO_ROTATE_GAP_MS
     const idlePollMs = Number(options.autoRotateIdlePollMs ?? AUTO_ROTATE_IDLE_POLL_MS)
     this.autoRotateIdlePollMs = Number.isFinite(idlePollMs)
       ? Math.max(20, Math.trunc(idlePollMs))
@@ -1023,6 +1022,15 @@ export class PoolService {
 
   private handleTunnelEnd(): void {
     this.scheduleEmit()
+    // A tunnel closing can be the start of a request gap: check for the
+    // pending rotation promptly instead of waiting for the next poll tick.
+    if (this.autoRotatePendingReason && !this.autoRotating) {
+      if (this.autoRotateTimer) {
+        clearTimeout(this.autoRotateTimer)
+        this.autoRotateTimer = null
+      }
+      this.scheduleAutoRotateRetry(10)
+    }
   }
 
   private scheduleEmit(): void {
@@ -1090,7 +1098,8 @@ export class PoolService {
     useEnvironment?: boolean
     autoContinueOnQuota?: boolean
   }): PoolSnapshot {
-    const nextDir = String(options.configDir ?? '').trim()
+    const nextDir =
+      options.configDir === undefined ? this.configDirInput : String(options.configDir).trim()
     const dirChanged = nextDir !== this.configDirInput
     this.configDirInput = nextDir
     if (options.opencodePath !== undefined) this.opencodePath = String(options.opencodePath).trim()
@@ -1130,7 +1139,8 @@ export class PoolService {
       const minutes = normalizeAutoRotateMinutes(options.autoRotateMinutes)
       if (minutes !== this.autoRotateMinutes) {
         this.autoRotateMinutes = minutes
-        this.restartAutoRotateTimer()
+        // Interval minutes do not affect a pending per-turn rotation.
+        if (this.autoRotateMode === 'interval') this.restartAutoRotateTimer()
       }
     }
     if (options.autoScanMinutes !== undefined) {
@@ -1474,7 +1484,9 @@ export class PoolService {
    * Point the bridge (and the next launch) at the next ready proxy, persist
    * the cursor and drop live tunnels so existing chats reconnect through it.
    */
-  async rotate(): Promise<{ rotatedTo: string; snapshot: PoolSnapshot }> {
+  async rotate(
+    options: { automatic?: boolean } = {}
+  ): Promise<{ rotatedTo: string; snapshot: PoolSnapshot }> {
     const cache = this.refreshSync()
     const count = cache.proxies.length
     if (!count) throw new Error(cache.error ?? 'proxy list is empty')
@@ -1497,20 +1509,18 @@ export class PoolService {
       const index = (referenceIndex + offset) % count
       const proxy = cache.proxies[index]
       if (isCooling(cache.state.entries[proxy.key], now)) continue
-      const previousProxyKey = this.bridgeProxyKey
+      if (!options.automatic) this.cancelPendingAutoRotateForExternalRotation()
       this.cursorValue = index
       this.bridgeProxyKey = proxy.key
       // Switch the sticky proxy synchronously before any await so a request
       // arriving during cursor persistence already picks the new proxy.
       this.hadBridgeTraffic = false
       this.autoRotateLastReason = `manual rotate → ${proxy.key}`
-      if (previousProxyKey && previousProxyKey !== proxy.key) {
-        // Close only tunnels still on the old proxy; bypass/direct connections
-        // and any newly opened tunnel on the new proxy stay alive. Automatic
-        // rotation waits for proxy tunnels to be idle before calling this;
-        // manual and quota rotations intentionally reconnect promptly.
-        this.bridge?.closeTunnelsForProxy(previousProxyKey)
-      }
+      // Close proxied tunnels not using the new sticky proxy, including any
+      // leftovers from an older/fallback proxy; bypass/direct and tunnels
+      // already on the new proxy stay alive. Automatic rotation waits for a
+      // request gap first; manual/quota rotations reconnect promptly.
+      this.bridge?.closeTunnelsExceptProxy(proxy.key)
       await this.persistCursor()
       this.refreshSync()
       return { rotatedTo: proxy.key, snapshot: this.snapshot() }
@@ -1536,11 +1546,6 @@ export class PoolService {
     this.recordAgentSession(event)
     const paneKey = event.paneKey ?? ''
     const isChat = paneKey.startsWith('structured-agent-session-')
-    if (isChat) {
-      const chatKey = orcaSessionIdFromPaneKey(paneKey) ?? paneKey
-      if (event.state === 'working') this.workingChatSessions.add(chatKey)
-      else this.workingChatSessions.delete(chatKey)
-    }
     if (this.autoRotateMode !== 'turn' || event.state !== 'done') return
     const isTrackedTerminal = Boolean(
       event.terminalId &&
@@ -1599,13 +1604,16 @@ export class PoolService {
     this.autoRotateTimer.unref?.()
   }
 
-  private scheduleAutoRotateRetry(): void {
+  private scheduleAutoRotateRetry(delayMs = this.autoRotateIdlePollMs): void {
     if (this.disposed || this.autoRotateTimer) return
     const pending = this.autoRotatePendingReason
     if (!pending) return
     if (this.autoRotateMode === 'off') return
     if (pending === 'turn end' && this.autoRotateMode !== 'turn') return
     if (pending === 'interval' && this.autoRotateMode !== 'interval') return
+    const wait = Number.isFinite(delayMs)
+      ? Math.max(5, Math.trunc(delayMs))
+      : this.autoRotateIdlePollMs
     this.autoRotateNextAt = null
     this.autoRotateTimer = setTimeout(() => {
       this.autoRotateTimer = null
@@ -1617,19 +1625,39 @@ export class PoolService {
       if (this.autoRotatePendingReason !== pending) return
       if (this.autoRotateMode === 'off') return
       void this.runAutoRotate(pending)
-    }, this.autoRotateIdlePollMs)
+    }, wait)
     this.autoRotateTimer.unref?.()
   }
 
+  private cancelPendingAutoRotateForExternalRotation(): void {
+    if (this.autoTurnTimer) {
+      clearTimeout(this.autoTurnTimer)
+      this.autoTurnTimer = null
+    }
+    if (this.autoRotatePendingReason === null) return
+    this.autoRotatePendingReason = null
+    if (this.autoRotateTimer) {
+      clearTimeout(this.autoRotateTimer)
+      this.autoRotateTimer = null
+    }
+    if (!this.disposed && this.autoRotateMode === 'interval') this.scheduleAutoRotateTick()
+  }
+
   private hasBusyOpenCodeTraffic(): boolean {
-    if (this.workingChatSessions.size > 0) return true
     const bridge = this.bridge
     if (!bridge) return false
     return bridge.hasBusyProxiedTunnels(
-      this.autoRotateIdleMs,
+      this.autoRotateGapMs,
       AUTO_ROTATE_PENDING_MS,
       Date.now()
     )
+  }
+
+  private autoRotateRetryDelay(): number {
+    const bridge = this.bridge
+    if (!bridge) return this.autoRotateIdlePollMs
+    const quietIn = bridge.nextProxiedQuietIn(this.autoRotateGapMs, Date.now())
+    return quietIn === null ? this.autoRotateIdlePollMs : quietIn
   }
 
   private scheduleNextIntervalAfterAttempt(): void {
@@ -1649,6 +1677,18 @@ export class PoolService {
       if (reason === 'interval') this.scheduleNextIntervalAfterAttempt()
       return
     }
+    if (this.hasBusyOpenCodeTraffic()) {
+      const firstWait = this.autoRotatePendingReason !== reason
+      this.autoRotatePendingReason = reason
+      this.autoRotateNextAt = null
+      this.autoRotateLastReason = `${reason}: waiting for a gap in OpenCode requests`
+      if (firstWait) {
+        this.onLog?.('oc-quota: auto-rotate waiting for a gap in OpenCode requests')
+        this.scheduleEmit()
+      }
+      this.scheduleAutoRotateRetry(this.autoRotateRetryDelay())
+      return
+    }
     const cache = this.refreshSync()
     const now = Date.now()
     const ready = cache.proxies.filter(
@@ -1661,18 +1701,6 @@ export class PoolService {
       if (reason === 'interval') this.scheduleNextIntervalAfterAttempt()
       return
     }
-    if (this.hasBusyOpenCodeTraffic()) {
-      const firstWait = this.autoRotatePendingReason !== reason
-      this.autoRotatePendingReason = reason
-      this.autoRotateNextAt = null
-      this.autoRotateLastReason = `${reason}: waiting for OpenCode requests to finish`
-      if (firstWait) {
-        this.onLog?.('oc-quota: auto-rotate waiting for OpenCode requests to finish')
-        this.scheduleEmit()
-      }
-      this.scheduleAutoRotateRetry()
-      return
-    }
     this.autoRotatePendingReason = null
     if (this.autoRotateTimer) {
       clearTimeout(this.autoRotateTimer)
@@ -1681,7 +1709,7 @@ export class PoolService {
     this.autoRotating = true
     try {
       const before = this.peekNextKey(cache, now)
-      const { rotatedTo } = await this.rotate()
+      const { rotatedTo } = await this.rotate({ automatic: true })
       if (rotatedTo === before) {
         this.autoRotateLastReason = `${reason}: next proxy unchanged`
         this.scheduleEmit()
